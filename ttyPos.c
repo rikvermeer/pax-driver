@@ -1,7 +1,7 @@
 #include "ttyPos.h"
 
-#define DRV_VERSION	"316"
-#define VERSION_DATE    "2026.02.04_01"
+#define DRV_VERSION	"317"
+#define VERSION_DATE    "2026.12.12_01"
 #define MAX_RETRY_S	5
 #define DRV_NAME	"ttyPos"
 

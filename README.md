@@ -2,7 +2,7 @@
 pax usb driver module ttyPos
 
 ## Version
-LinuxDriver_V316_20260204
+LinuxDriver_V317_20261212
 
 ## Changelog
 
