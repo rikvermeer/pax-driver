@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/time.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 
 #include <linux/err.h>
 #include <linux/kthread.h>
@@ -116,6 +117,7 @@ struct tty_pos {
 	struct kref kref;
 	struct mutex io_mutex;		/* synchronize I/O with disconnect */
 	spinlock_t lock;			/* protect state and transmit queue */
+	struct task_struct *thread;
 	volatile u8 ThreadState;
 
 	unsigned char SeqCount;

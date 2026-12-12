@@ -295,7 +295,7 @@ static void SleepMs(unsigned int nMs, struct tty_pos *dev)
 	}
 
 	wait_event_timeout(pdx->write_wait,
-	    (atomic_read(&pdx->write_flag) == 1), timeout);
+	    atomic_read(&pdx->write_flag) || kthread_should_stop(), timeout);
 }
 
 static int ThreadProcessing(void *data)
@@ -396,11 +396,12 @@ static int ThreadProcessing(void *data)
     }
     if(retval)goto exit;
 
-	while (pdx->ThreadState == THREAD_RUNNING) {
+	while (pdx->ThreadState == THREAD_RUNNING && !kthread_should_stop()) {
 
 		/* get device buffer status */
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			/* building command pack */
 			if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
 			pdx->BioPack->SeqNo = pdx->SeqCount;
@@ -453,7 +454,8 @@ static int ThreadProcessing(void *data)
  r_process:	/* read from usb device */
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			if (!pdx->BioDevState.TxLeft)
 				goto w_process;
 
@@ -577,7 +579,8 @@ static int ThreadProcessing(void *data)
 		}
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			if (wlen == 0)
 				break;
 
@@ -717,9 +720,36 @@ static void pos_delete(struct kref *kref)
 	kvfree(pdx);
 }
 
+static void pos_stop_thread(struct tty_pos *pdx)
+{
+	struct task_struct *thread;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	thread = pdx->thread;
+	pdx->thread = NULL;
+	if (THREAD_IS_RUNNING(pdx->ThreadState))
+		pdx->ThreadState = THREAD_STOPPED;
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	if (!thread)
+		return;
+
+	atomic_set(&pdx->write_flag, 1);
+	wake_up(&pdx->write_wait);
+	usb_kill_urb(pdx->urb);
+	kthread_stop(thread);
+	put_task_struct(thread);
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	pdx->ThreadState = THREAD_INIT;
+	spin_unlock_irqrestore(&pdx->lock, flags);
+}
+
 static int pos_open(struct tty_struct *tty, struct file *filp)
 {
 	struct tty_pos *pdx;
+	struct task_struct *thread;
     volatile unsigned int cnt=0;
     int ret=0;
 	unsigned long flags;
@@ -772,26 +802,32 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
         }
     }
 
+	pos_stop_thread(pdx);
+
     #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
     tty_port_tty_set(&pos_port[pdx->devIndex], tty);
     #endif
 
-    spin_lock_irqsave(&pdx->lock, flags);
+	thread = kthread_create(ThreadProcessing, pdx, "ttyPos/%u",
+	    pdx->devIndex);
+	if (IS_ERR(thread)) {
+		ret = PTR_ERR(thread);
+		ERR("failed to create kernel thread: %d\n", ret);
+		goto exit;
+	}
+	get_task_struct(thread);
+	spin_lock_irqsave(&pdx->lock, flags);
+	if (atomic_read(&pdx->discon)) {
+		spin_unlock_irqrestore(&pdx->lock, flags);
+		kthread_stop(thread);
+		put_task_struct(thread);
+		ret = -ENODEV;
+		goto exit;
+	}
+	pdx->thread = thread;
 	pdx->ThreadState = THREAD_RUNNING;
-    spin_unlock_irqrestore(&pdx->lock, flags);
-    {
-        struct task_struct *thread;
-        thread = kthread_run(ThreadProcessing,(struct tty_pos *)pdx,"ThreadProcessing");
-        if (IS_ERR(thread))
-        {
-            spin_lock_irqsave(&pdx->lock, flags);
-    		pdx->ThreadState = THREAD_INIT;
-            spin_unlock_irqrestore(&pdx->lock, flags);
-    		ret = -ESRCH;
-    		ERR("FAILED TO CREATE KERNEL THREAD!\n");
-            goto exit;
-    	}
-    }
+	spin_unlock_irqrestore(&pdx->lock, flags);
+	wake_up_process(thread);
     atomic_inc(&pdx->openCnt);
 
 exit:
@@ -837,27 +873,14 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 		msleep(50);
 	}
 
+	pos_stop_thread(pdx);
 	spin_lock_irqsave(&pdx->lock, flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
-    {
-        pdx->ThreadState=THREAD_STOPPED;
-		spin_unlock_irqrestore(&pdx->lock, flags);
-		while(pdx->ThreadState==THREAD_STOPPED)
-		{
-			msleep(1);
-		}
-    }
-    else
-    {
-        INIT_POOL_BUFFER(pdx->TxPool);
-		spin_unlock_irqrestore(&pdx->lock, flags);
-
-		for(i=0;i<3;i++)
-		{
-			tty_wakeup(tty);
-			msleep(1);
-		}
-    }
+	INIT_POOL_BUFFER(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+	for (i = 0; i < 3; i++) {
+		tty_wakeup(tty);
+		msleep(1);
+	}
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 	tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
@@ -1258,6 +1281,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	init_waitqueue_head(&pdx->write_wait);
 	atomic_set(&pdx->write_flag, 0);
+	mutex_init(&pdx->io_mutex);
 	spin_lock_init(&pdx->lock);
 
     atomic_set(&pdx->discon,0);
@@ -1341,23 +1365,12 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 	if (pdx == NULL)return;
 
 	mutex_lock(&pdx_table_lock);
+	spin_lock_irqsave(&pdx->lock, flags);
 	atomic_set(&pdx->discon, 1);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	mutex_unlock(&pdx_table_lock);
 
-	spin_lock_irqsave(&pdx->lock, flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
-    {
-        pdx->ThreadState=THREAD_STOPPED;
-		spin_unlock_irqrestore(&pdx->lock, flags);
-		while(pdx->ThreadState==THREAD_STOPPED)
-		{
-			msleep(1);
-		}
-    }
-    else
-    {
-		spin_unlock_irqrestore(&pdx->lock, flags);
-    }
+	pos_stop_thread(pdx);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 	tty_port_unregister_device(&pos_port[pdx->devIndex], pos_tty_driver,
