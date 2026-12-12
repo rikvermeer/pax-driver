@@ -92,7 +92,6 @@ typedef struct {
 struct tty_pos {
 	struct tty_struct *tty;
 	unsigned char devIndex;
-    atomic_t rc_busy;
     atomic_t discon;
     atomic_t openCnt;
 

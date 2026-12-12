@@ -6,6 +6,7 @@
 #define DRV_NAME	"ttyPos"
 
 static struct tty_pos *pdx_table[POS_TTY_MINORS];
+static DEFINE_MUTEX(pdx_table_lock);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 static struct tty_port	pos_port[POS_TTY_MINORS];
@@ -682,8 +683,6 @@ static int ThreadProcessing(void *data)
 		ResetPipePort(pdx);
 	}
 
-    atomic_set(&pdx->openCnt,0);
-
 	if(tty!=NULL)
 	{
 		spin_lock_irqsave(&pdx->lock, flags);
@@ -708,20 +707,10 @@ static void pos_delete(struct kref *kref)
 {
 	struct tty_pos *pdx = to_pos_dev(kref);
 
-	if (pdx == NULL)
-		return;
-
-    if(pdx->devIndex >= POS_TTY_MINORS)
-		return;
-
-    while(atomic_read(&pdx->rc_busy)==1)
-        msleep(100);
-
-	if (pdx->tty) {
-		pdx->tty->driver_data = NULL;
-	}
-
-	pdx_table[pdx->devIndex] = NULL;
+	mutex_lock(&pdx_table_lock);
+	if (pdx_table[pdx->devIndex] == pdx)
+		pdx_table[pdx->devIndex] = NULL;
+	mutex_unlock(&pdx_table_lock);
 	usb_free_urb(pdx->urb);
 	usb_put_dev(pdx->udev);
 	kfree(pdx->BioPack);
@@ -740,12 +729,19 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
     if(tty==NULL)return -EINVAL;
     if(tty->index >= POS_TTY_MINORS || tty->index<0)return -ECHRNG;
 
+	mutex_lock(&pdx_table_lock);
 	pdx = pdx_table[tty->index];
-	if (pdx == NULL)
+	if (pdx == NULL || atomic_read(&pdx->discon) ||
+	    !kref_get_unless_zero(&pdx->kref)) {
+		mutex_unlock(&pdx_table_lock);
 		return -ENODEV;
+	}
+	mutex_unlock(&pdx_table_lock);
 
-    if(pdx->interface==NULL || atomic_read(&pdx->discon))
-        return -EIO;
+	if (pdx->interface == NULL || atomic_read(&pdx->discon)) {
+		ret = -EIO;
+		goto out_put;
+	}
 
 	spin_lock_irqsave(&pdx->lock, flags);
     if(THREAD_IS_RUNNING(pdx->ThreadState))
@@ -755,8 +751,6 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
 		return 0;
 	}
 	spin_unlock_irqrestore(&pdx->lock, flags);
-
-    atomic_set(&pdx->rc_busy,1);
 
 	tty->driver_data = pdx;
 	pdx->tty = tty;
@@ -801,7 +795,17 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
     atomic_inc(&pdx->openCnt);
 
 exit:
-    atomic_set(&pdx->rc_busy,0);
+	if (ret) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+		tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
+#endif
+		pdx->tty = NULL;
+		tty->driver_data = NULL;
+	}
+	if (!ret)
+		return 0;
+out_put:
+	kref_put(&pdx->kref, pos_delete);
 	return ret;
 }
 
@@ -817,19 +821,12 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 
 	pdx = tty->driver_data;
 	if (pdx == NULL)return;
-    if(pdx_table[pdx->devIndex]==NULL)
-        return;
-
-    #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
-    #endif
 
     if(atomic_read(&pdx->openCnt)==0)return;
-    atomic_set(&pdx->rc_busy,1);
     atomic_dec(&pdx->openCnt);
 	if(atomic_read(&pdx->openCnt))
 	{
-        atomic_set(&pdx->rc_busy,0);
+		kref_put(&pdx->kref, pos_delete);
         return;
 	}
 
@@ -862,7 +859,12 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 		}
     }
 
-    atomic_set(&pdx->rc_busy,0);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
+#endif
+	pdx->tty = NULL;
+	tty->driver_data = NULL;
+	kref_put(&pdx->kref, pos_delete);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
@@ -1210,18 +1212,22 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	int i, retval = -ENOMEM;
 
+	mutex_lock(&pdx_table_lock);
     for(i=0;i<POS_TTY_MINORS;i++)
     {
 		if (pdx_table[i] == NULL)
 			break;
 	}
 
-	if (i == POS_TTY_MINORS)
+	if (i == POS_TTY_MINORS) {
+		mutex_unlock(&pdx_table_lock);
 		return -ENOSPC;
+	}
 
 	pdx = kvzalloc(sizeof(*pdx), GFP_KERNEL);
 	if (!pdx) {
 		ERR("OUT OF MEMORY pdx\n");
+		mutex_unlock(&pdx_table_lock);
 		return -ENOMEM;
 	}
 
@@ -1229,6 +1235,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 	if (!pdx->BioPack) {
 		ERR("OUT OF MEMORY BioPack\n");
 		kvfree(pdx);
+		mutex_unlock(&pdx_table_lock);
 		return -ENOMEM;
 	}
 
@@ -1238,6 +1245,7 @@ static int pos_usb_probe(struct usb_interface *interface,
     atomic_set(&pdx->openCnt,0);
 	pdx->devIndex = i;
 	pdx_table[pdx->devIndex] = pdx;
+	mutex_unlock(&pdx_table_lock);
     pdx->maxdata=508;
     pdx->ThreadState = THREAD_INIT;
 
@@ -1252,7 +1260,6 @@ static int pos_usb_probe(struct usb_interface *interface,
 	atomic_set(&pdx->write_flag, 0);
 	spin_lock_init(&pdx->lock);
 
-    atomic_set(&pdx->rc_busy,0);
     atomic_set(&pdx->discon,0);
 
 	pdx->udev = usb_get_dev(interface_to_usbdev(interface));
@@ -1333,7 +1340,9 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 	pdx = usb_get_intfdata(interface);
 	if (pdx == NULL)return;
 
-    atomic_set(&pdx->discon,1);
+	mutex_lock(&pdx_table_lock);
+	atomic_set(&pdx->discon, 1);
+	mutex_unlock(&pdx_table_lock);
 
 	spin_lock_irqsave(&pdx->lock, flags);
     if(THREAD_IS_RUNNING(pdx->ThreadState))
@@ -1353,6 +1362,7 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 	tty_port_unregister_device(&pos_port[pdx->devIndex], pos_tty_driver,
 	    pdx->devIndex);
+	tty_port_tty_hangup(&pos_port[pdx->devIndex], false);
 #else
 	tty_unregister_device(pos_tty_driver, pdx->devIndex);
 #endif
