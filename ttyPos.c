@@ -870,8 +870,11 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
     atomic_set(&pdx->rc_busy,0);
 }
 
-static int pos_write(struct tty_struct *tty, const unsigned char *buf,
-    int count)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+static ssize_t pos_write(struct tty_struct *tty, const u8 *buf, size_t count)
+#else
+static int pos_write(struct tty_struct *tty, const unsigned char *buf, int count)
+#endif
 {
 	struct tty_pos *pdx = tty->driver_data;
 	unsigned int wn, i;
@@ -921,7 +924,7 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf,
 	return retval;
 }
 
-static int pos_write_room(struct tty_struct *tty)
+static unsigned int pos_write_room(struct tty_struct *tty)
 {
 	struct tty_pos *pdx = tty->driver_data;
 	int room = -EINVAL;
@@ -959,7 +962,10 @@ static int pos_ioctl(struct tty_struct *tty, unsigned int cmd,
 #define RELEVANT_IFLAG(iflag) \
 	((iflag) & (IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK))
 
-#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+static void pos_set_termios(struct tty_struct *tty,
+    const struct ktermios *old_termios)
+#elif (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
 static void pos_set_termios(struct tty_struct *tty,
     struct ktermios *old_termios)
 #else
@@ -1092,7 +1098,7 @@ static void pos_flush_buffer(struct tty_struct *tty)
 	tty_wakeup(tty);
 }
 
-static int pos_chars_in_buffer(struct tty_struct *tty)
+static unsigned int pos_chars_in_buffer(struct tty_struct *tty)
 {
 	int in_buf_len;
 	struct tty_pos *pdx;
@@ -1434,12 +1440,20 @@ static void pos_port_shutdown(struct tty_port *port)
 
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static bool pos_carrier_raised(struct tty_port *port)
+#else
 static int pos_carrier_raised(struct tty_port *port)
+#endif
 {
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static void pos_dtr_rts(struct tty_port *port, bool onoff)
+#else
 static void pos_dtr_rts(struct tty_port *port, int onoff)
+#endif
 {
 }
 

@@ -4,10 +4,6 @@ KERNEL_DIR:=/lib/modules/$(KERNEL_VER)/build
 OUT_DIR:=$(CURDIR)/out
 INSTALL_DIR:=/lib/modules/$(KERNEL_VER)/extra
 
-KBUILD_CFLAGS1:=$(call cc-option,-Wno-error=implicit-function-declaration,)
-KBUILD_CFLAGS2:=$(call cc-option,-Wno-error=incompatible-pointer-types,)
-KBUILD_CFLAGS+=$(KBUILD_CFLAGS1)
-KBUILD_CFLAGS+=$(KBUILD_CFLAGS2)
 obj-m := $(MODULE).o
 
 .PHONY: all clean install uninstall load unload reload info logs status
