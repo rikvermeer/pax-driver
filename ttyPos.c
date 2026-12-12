@@ -117,74 +117,57 @@ static void UrbCallBack(struct urb *urb,struct pt_regs *regs)
 	wake_up(&pdx->urb_wait);
 }
 
-static int SendAndWaitUrb(struct tty_pos *dev,unsigned char isOut,
-    unsigned int pipe,unsigned char *buffer,unsigned int length,
+static int SendAndWaitUrb(struct tty_pos *dev, unsigned int pipe,
+    unsigned char *buffer, unsigned int length,
     unsigned int *act_length)
 {
 	struct tty_pos *pdx = dev;
-	int retval=0;
-    volatile unsigned int actlen,tlen;
+	unsigned int actlen = 0;
+	unsigned int tlen;
+	int retval = 0;
 
-    actlen=0;
-    *act_length = 0;
-    while(1)
-    {
-        if(isOut)
-        {
-            if((length-actlen)>MAX_TRANSFER_SIZE)tlen=MAX_TRANSFER_SIZE;
-            else tlen=length-actlen;
-        }
-        else tlen = MAX_TRANSFER_SIZE;
+	*act_length = 0;
+	while (actlen < length) {
+		tlen = min_t(unsigned int, length - actlen,
+		    MAX_TRANSFER_SIZE);
 
-    	atomic_set(&pdx->urb_done, 0);
-    	usb_fill_bulk_urb(pdx->urb, pdx->udev,pipe,buffer+actlen, tlen, UrbCallBack, pdx);
+		atomic_set(&pdx->urb_done, 0);
+		usb_fill_bulk_urb(pdx->urb, pdx->udev, pipe, buffer + actlen,
+		    tlen, UrbCallBack, pdx);
 
-    	/* send the data out the bulk port */
-    	retval = usb_submit_urb(pdx->urb, GFP_ATOMIC);
-    	if (retval) {
-    		ERR("%s - FAILED SUBMITTING WRITE URB: %d", __func__, retval);
-    		retval = 1;
-    		goto exit;
-    	}
-
-        retval = wait_event_timeout(pdx->urb_wait,
-    	    (atomic_read(&pdx->urb_done) == 1), pdx->timeout_jiffies);
-    	if (retval == 0)
-        {
-    		if (atomic_read(&pdx->urb_done) == 0)
-            {
-                usb_kill_urb(pdx->urb);
-        		retval = 2;
-                goto exit;
-    		}
-    	}
-    	else if (retval < 0)
-        {
-    		ERR("%s - WAIT FAILED: %d", __func__, retval);
-    		retval = 3;
-    		goto exit;
-    	}
-
-        actlen+=pdx->urb->actual_length;
-        if(pdx->urb->actual_length!=tlen  || actlen>=length)
-        {
-            retval=0;
-            *act_length = actlen;
-            goto exit;
-        }
-    }
-
- exit:
-	if (pdx->urb->status)
-    {
-		/* if (pdx->urb->status != -EREMOTEIO) */
-		{
-			ERR("%s - error status: %d,done:%d length:%d,pipe:0x%X", __func__,
-			    pdx->urb->status,atomic_read(&pdx->urb_done),length,pipe);
-            ERR("urb transfer_buffer_length:%d,actual_length:%d\n",pdx->urb->transfer_buffer_length,
-                pdx->urb->actual_length);
+		/* send the data out the bulk port */
+		retval = usb_submit_urb(pdx->urb, GFP_KERNEL);
+		if (retval) {
+			ERR("%s - failed to submit URB: %d\n", __func__,
+			    retval);
+			goto out;
 		}
+
+		retval = wait_event_timeout(pdx->urb_wait,
+		    atomic_read(&pdx->urb_done), pdx->timeout_jiffies);
+		if (!retval) {
+			usb_kill_urb(pdx->urb);
+			retval = -ETIMEDOUT;
+			goto out;
+		}
+
+		if (pdx->urb->status) {
+			retval = pdx->urb->status;
+			goto out;
+		}
+
+		actlen += pdx->urb->actual_length;
+		if (pdx->urb->actual_length != tlen)
+			break;
 	}
+
+	*act_length = actlen;
+	return 0;
+
+out:
+	ERR("%s - transfer failed: %d, done: %d, length: %u, "
+	    "actual: %u, pipe: %#x\n", __func__, retval,
+	    atomic_read(&pdx->urb_done), length, actlen, pipe);
 	return retval;
 }
 
@@ -206,16 +189,16 @@ static int ProcessCommand(struct tty_pos *dev)
     else SetChecksum((ST_BULK_IO *)pdx->BioPack);
 
 	if (pdx->urb == NULL)
-		return 18;
+		return -ENODEV;
 
 	if (pdx->urb->status == -EINPROGRESS)
-		return 19;
+		return -EBUSY;
 
-	retval = SendAndWaitUrb((struct tty_pos *)pdx,1,usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr),
+	retval = SendAndWaitUrb((struct tty_pos *)pdx, usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr),
         (unsigned char *)pdx->BioPack,pdx->BioPack->Len + 4,&actlen);
 
 	if (retval != 0)
-		return retval + 10;
+		return retval;
 
     reqType = pdx->BioPack->ReqType;
 	/* stage 2: receive answer pack */
@@ -225,29 +208,34 @@ static int ProcessCommand(struct tty_pos *dev)
 	pdx->BioPack->ReqType = 0;
 	pdx->BioPack->Len = 0;
 	if (pdx->urb == NULL)
-		return 28;
+		return -ENODEV;
 
     if(reqType!=READ_COMMAND)
     {
-    	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-            (unsigned char*)pdx->BioPack,MAX_TRANSFER_SIZE,&actlen);
-    	if (retval != 0)
-    		return retval + 20;
+		retval = SendAndWaitUrb(pdx,
+		    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
+		    (unsigned char *)pdx->BioPack, MAX_TRANSFER_SIZE, &actlen);
+		if (retval != 0)
+			return retval;
     }
     else
     {
         buf=(unsigned char*)pdx->BioPack;
-    	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-            buf,MAX_TRANSFER_SIZE,&actlen);
-    	if (retval != 0)
-    		return retval + 20;
+		retval = SendAndWaitUrb(pdx,
+		    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
+		    buf, MAX_TRANSFER_SIZE, &actlen);
+		if (retval != 0)
+			return retval;
 
         if((pdx->BioPack->Len+4)>MAX_TRANSFER_SIZE)
         {
-        	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-                buf+MAX_TRANSFER_SIZE,pdx->BioPack->Len+4-MAX_TRANSFER_SIZE,&actlen);
-        	if (retval != 0)
-        		return retval + 20;
+			retval = SendAndWaitUrb(pdx,
+			    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
+			    buf + MAX_TRANSFER_SIZE,
+			    pdx->BioPack->Len + 4 - MAX_TRANSFER_SIZE,
+			    &actlen);
+			if (retval != 0)
+				return retval;
         }
     }
 
@@ -365,9 +353,10 @@ static int ThreadProcessing(void *data)
 		pdx->BioPack->Len = 0;
         retval = ProcessCommand((struct tty_pos *)pdx);
 
-        if(retval!=0)
-        {
-            retval+=400;
+		if(retval!=0)
+		{
+			if (retval > 0)
+				retval += 400;
             goto loop_g_tail;
         }
         if(pdx->BioPack->Len !=2)
@@ -420,7 +409,8 @@ static int ThreadProcessing(void *data)
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 100;
+				if (retval > 0)
+					retval += 100;
 				goto loop_s_tail;
 			}
 
@@ -495,7 +485,8 @@ static int ThreadProcessing(void *data)
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 200;
+				if (retval > 0)
+					retval += 200;
 				goto loop_r_tail;
 			}
 
@@ -604,7 +595,8 @@ static int ThreadProcessing(void *data)
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 300;
+				if (retval > 0)
+					retval += 300;
 				goto loop_w_tail;
 			}
 
