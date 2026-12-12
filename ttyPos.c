@@ -1,15 +1,70 @@
 #include "ttyPos.h"
 
-#define DRV_VERSION	"316"
-#define VERSION_DATE    "2026.02.04_01"
+#define DRV_VERSION	"317"
+#define VERSION_DATE    "2026.12.12_01"
 #define MAX_RETRY_S	5
 #define DRV_NAME	"ttyPos"
 
 static struct tty_pos *pdx_table[POS_TTY_MINORS];
+static DEFINE_MUTEX(pdx_table_lock);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 static struct tty_port	pos_port[POS_TTY_MINORS];
 #endif
+
+#define PAX_PACKET_HEADER_SIZE offsetof(ST_BULK_IO, Data)
+
+static u16 pax_packet_len(const ST_BULK_IO *packet)
+{
+	return get_unaligned_le16(&packet->Len);
+}
+
+static void pax_packet_set_len(ST_BULK_IO *packet, u16 len)
+{
+	put_unaligned_le16(len, &packet->Len);
+}
+
+static u16 pax_device_version(const struct tty_pos *pdx)
+{
+	return le16_to_cpu(pdx->udev->descriptor.bcdDevice);
+}
+
+static u8 pax_thread_state(const struct tty_pos *pdx)
+{
+	return READ_ONCE(pdx->ThreadState);
+}
+
+static bool pax_tx_empty(struct tty_pos *pdx)
+{
+	unsigned long flags;
+	bool empty;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	empty = IS_POOL_EMPTY(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	return empty;
+}
+
+static unsigned int pax_tx_used(struct tty_pos *pdx)
+{
+	unsigned long flags;
+	unsigned int used;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	used = GET_USING_POOL(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	return used;
+}
+
+static void pax_decode_state(ST_BIO_STATE *state, const u8 *data)
+{
+	state->TxBufSize = get_unaligned_le32(data);
+	state->RxBufSize = get_unaligned_le32(data + sizeof(__le32));
+	state->TxLeft = get_unaligned_le32(data + 2 * sizeof(__le32));
+	state->RxLeft = get_unaligned_le32(data + 3 * sizeof(__le32));
+}
 
 static unsigned char ResetPipePort(struct tty_pos *dev)
 {
@@ -51,7 +106,7 @@ static int VerifyChecksum(ST_BULK_IO *p_bio)
 	unsigned char a, b;
 	int i, dn;
 
-	dn = p_bio->Len + 4;
+	dn = pax_packet_len(p_bio) + PAX_PACKET_HEADER_SIZE;
 	a = 0;
 
 	for (i = 2; i < dn; i++) {
@@ -75,7 +130,7 @@ static void SetChecksum(ST_BULK_IO *p_bio)
 	unsigned char a;
 	int i, dn;
 
-	dn = p_bio->Len + 4;
+	dn = pax_packet_len(p_bio) + PAX_PACKET_HEADER_SIZE;
 	a = 0;
 
 	for (i = 2; i < dn; i++) {
@@ -117,74 +172,57 @@ static void UrbCallBack(struct urb *urb,struct pt_regs *regs)
 	wake_up(&pdx->urb_wait);
 }
 
-static int SendAndWaitUrb(struct tty_pos *dev,unsigned char isOut,
-    unsigned int pipe,unsigned char *buffer,unsigned int length,
+static int SendAndWaitUrb(struct tty_pos *dev, unsigned int pipe,
+    unsigned char *buffer, unsigned int length,
     unsigned int *act_length)
 {
 	struct tty_pos *pdx = dev;
-	int retval=0;
-    volatile unsigned int actlen,tlen;
+	unsigned int actlen = 0;
+	unsigned int tlen;
+	int retval = 0;
 
-    actlen=0;
-    *act_length = 0;
-    while(1)
-    {
-        if(isOut)
-        {
-            if((length-actlen)>MAX_TRANSFER_SIZE)tlen=MAX_TRANSFER_SIZE;
-            else tlen=length-actlen;
-        }
-        else tlen = MAX_TRANSFER_SIZE;
+	*act_length = 0;
+	while (actlen < length) {
+		tlen = min_t(unsigned int, length - actlen,
+		    MAX_TRANSFER_SIZE);
 
-    	atomic_set(&pdx->urb_done, 0);
-    	usb_fill_bulk_urb(pdx->urb, pdx->udev,pipe,buffer+actlen, tlen, UrbCallBack, pdx);
+		atomic_set(&pdx->urb_done, 0);
+		usb_fill_bulk_urb(pdx->urb, pdx->udev, pipe, buffer + actlen,
+		    tlen, UrbCallBack, pdx);
 
-    	/* send the data out the bulk port */
-    	retval = usb_submit_urb(pdx->urb, GFP_ATOMIC);
-    	if (retval) {
-    		ERR("%s - FAILED SUBMITTING WRITE URB: %d", __func__, retval);
-    		retval = 1;
-    		goto exit;
-    	}
-
-        retval = wait_event_timeout(pdx->urb_wait,
-    	    (atomic_read(&pdx->urb_done) == 1), pdx->timeout_jiffies);
-    	if (retval == 0)
-        {
-    		if (atomic_read(&pdx->urb_done) == 0)
-            {
-                usb_kill_urb(pdx->urb);
-        		retval = 2;
-                goto exit;
-    		}
-    	}
-    	else if (retval < 0)
-        {
-    		ERR("%s - WAIT FAILED: %d", __func__, retval);
-    		retval = 3;
-    		goto exit;
-    	}
-
-        actlen+=pdx->urb->actual_length;
-        if(pdx->urb->actual_length!=tlen  || actlen>=length)
-        {
-            retval=0;
-            *act_length = actlen;
-            goto exit;
-        }
-    }
-
- exit:
-	if (pdx->urb->status)
-    {
-		/* if (pdx->urb->status != -EREMOTEIO) */
-		{
-			ERR("%s - error status: %d,done:%d length:%d,pipe:0x%X", __func__,
-			    pdx->urb->status,atomic_read(&pdx->urb_done),length,pipe);
-            ERR("urb transfer_buffer_length:%d,actual_length:%d\n",pdx->urb->transfer_buffer_length,
-                pdx->urb->actual_length);
+		/* send the data out the bulk port */
+		retval = usb_submit_urb(pdx->urb, GFP_KERNEL);
+		if (retval) {
+			ERR("%s - failed to submit URB: %d\n", __func__,
+			    retval);
+			goto out;
 		}
+
+		retval = wait_event_timeout(pdx->urb_wait,
+		    atomic_read(&pdx->urb_done), pdx->timeout_jiffies);
+		if (!retval) {
+			usb_kill_urb(pdx->urb);
+			retval = -ETIMEDOUT;
+			goto out;
+		}
+
+		if (pdx->urb->status) {
+			retval = pdx->urb->status;
+			goto out;
+		}
+
+		actlen += pdx->urb->actual_length;
+		if (pdx->urb->actual_length != tlen)
+			break;
 	}
+
+	*act_length = actlen;
+	return 0;
+
+out:
+	ERR("%s - transfer failed: %d, done: %d, length: %u, "
+	    "actual: %u, pipe: %#x\n", __func__, retval,
+	    atomic_read(&pdx->urb_done), length, actlen, pipe);
 	return retval;
 }
 
@@ -192,112 +230,94 @@ static int SendAndWaitUrb(struct tty_pos *dev,unsigned char isOut,
 static int ProcessCommand(struct tty_pos *dev)
 {
 	struct tty_pos *pdx = dev;
+	unsigned int actlen;
+	unsigned int packet_size;
+	unsigned int remaining;
+	unsigned char *buf = (unsigned char *)pdx->BioPack;
+	unsigned char req_type;
+	u16 packet_len;
+	bool protocol_v3;
 	int retval;
-    unsigned int actlen;
-    unsigned char reqType;
-    unsigned char *buf;
 
 	/* stage 1: send command pack */
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
-    {
-        pdx->BioPack->Len += 1;
-        pdx->BioPack->Data[pdx->BioPack->Len-1]=GetXOR((unsigned char *)pdx->BioPack, pdx->BioPack->Len-1+4);
-    }
-    else SetChecksum((ST_BULK_IO *)pdx->BioPack);
-
 	if (pdx->urb == NULL)
-		return 18;
+		return -ENODEV;
 
 	if (pdx->urb->status == -EINPROGRESS)
-		return 19;
+		return -EBUSY;
 
-	retval = SendAndWaitUrb((struct tty_pos *)pdx,1,usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr),
-        (unsigned char *)pdx->BioPack,pdx->BioPack->Len + 4,&actlen);
+	protocol_v3 = pax_device_version(pdx) >= 0x300;
+	packet_len = pax_packet_len(pdx->BioPack);
+	if (packet_len > MAX_DATA || (protocol_v3 && packet_len == MAX_DATA))
+		return -EMSGSIZE;
+
+	if (protocol_v3) {
+		pax_packet_set_len(pdx->BioPack, packet_len + 1);
+		pdx->BioPack->Data[packet_len] = GetXOR(buf,
+		    packet_len + PAX_PACKET_HEADER_SIZE);
+	} else {
+		SetChecksum(pdx->BioPack);
+	}
+
+	req_type = pdx->BioPack->ReqType & 0x0f;
+	packet_size = pax_packet_len(pdx->BioPack) + PAX_PACKET_HEADER_SIZE;
+	retval = SendAndWaitUrb(pdx,
+	    usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr), buf,
+	    packet_size, &actlen);
 
 	if (retval != 0)
-		return retval + 10;
+		return retval;
 
-    reqType = pdx->BioPack->ReqType;
 	/* stage 2: receive answer pack */
-
-	/* clear pack flags */
 	pdx->BioPack->SeqNo = 0;
 	pdx->BioPack->ReqType = 0;
-	pdx->BioPack->Len = 0;
-	if (pdx->urb == NULL)
-		return 28;
+	pax_packet_set_len(pdx->BioPack, 0);
 
-    if(reqType!=READ_COMMAND)
-    {
-    	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-            (unsigned char*)pdx->BioPack,MAX_TRANSFER_SIZE,&actlen);
-    	if (retval != 0)
-    		return retval + 20;
-    }
-    else
-    {
-        buf=(unsigned char*)pdx->BioPack;
-    	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-            buf,MAX_TRANSFER_SIZE,&actlen);
-    	if (retval != 0)
-    		return retval + 20;
+	retval = SendAndWaitUrb(pdx,
+	    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr), buf,
+	    MAX_TRANSFER_SIZE, &actlen);
+	if (retval != 0)
+		return retval;
+	if (actlen < PAX_PACKET_HEADER_SIZE)
+		return -EPROTO;
 
-        if((pdx->BioPack->Len+4)>MAX_TRANSFER_SIZE)
-        {
-        	retval = SendAndWaitUrb((struct tty_pos *)pdx,0,usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-                buf+MAX_TRANSFER_SIZE,pdx->BioPack->Len+4-MAX_TRANSFER_SIZE,&actlen);
-        	if (retval != 0)
-        		return retval + 20;
-        }
-    }
+	packet_len = pax_packet_len(pdx->BioPack);
+	if (packet_len > MAX_DATA)
+		return -EMSGSIZE;
+	packet_size = packet_len + PAX_PACKET_HEADER_SIZE;
 
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
-    {
-        if(pdx->BioPack->Len<1)return 29;
-        if(GetXOR((unsigned char *)pdx->BioPack, pdx->BioPack->Len+4))
-        {
-            ERR("VERIFY CHECKSUM FAILED: %d\n", retval);
-    		ERR("%X; %X; %X\n", pdx->BioPack->SeqNo,
-    		    pdx->BioPack->ReqType, pdx->BioPack->Len);
-            return 29;
-        }
-        pdx->BioPack->Len -=1;
-    }
-    else
-    {
-    	if (VerifyChecksum((ST_BULK_IO *)pdx->BioPack))
-        {
-    		unsigned int i;
-    		/* unsigned char x; */
+	if (packet_size > MAX_TRANSFER_SIZE) {
+		if (req_type != READ_COMMAND || actlen != MAX_TRANSFER_SIZE)
+			return -EPROTO;
 
-    		ERR("VERIFY CHECKSUM FAILED: %d\n", retval);
-    		ERR("%X; %X; %X\n", pdx->BioPack->SeqNo,
-    		    pdx->BioPack->ReqType, pdx->BioPack->Len);
+		remaining = packet_size - MAX_TRANSFER_SIZE;
+		retval = SendAndWaitUrb(pdx,
+		    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
+		    buf + MAX_TRANSFER_SIZE, remaining, &actlen);
+		if (retval != 0)
+			return retval;
+		if (actlen != remaining)
+			return -EPROTO;
+	} else if (actlen < packet_size) {
+		return -EPROTO;
+	}
 
-    		for (i = 0; i < 508; i++) {
-    			INFO("%X\n", pdx->BioPack->Data[i]);
-    		}
-#if 0
-    		for (i = 0, x = pdx->BioPack.Data[0];
-    		    i < pdx->BioPack.Len; i++, x++) {
-    			if (pdx->BioPack.Data[i] != x) {
-    				printk(KERN_ALERT "%d: %X; %X\n", i - 1,
-    				    pdx->BioPack.Data[i - 1], x - 1);
-    				printk(KERN_ALERT "%d: %X; %X\n", i,
-    				    pdx->BioPack.Data[i], x);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 1,
-    				    pdx->BioPack.Data[i + 1], x + 1);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 2,
-    				    pdx->BioPack.Data[i + 2], x + 2);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 3,
-    				    pdx->BioPack.Data[i + 3], x + 3);
-    				break;
-    			}
+	if (protocol_v3) {
+		if (packet_len < 1)
+			return -EBADMSG;
+		if (GetXOR(buf, packet_size)) {
+			ERR("verify checksum failed: seq: %02x, type: %02x, "
+			    "length: %u\n", pdx->BioPack->SeqNo,
+			    pdx->BioPack->ReqType, packet_len);
+			return -EBADMSG;
 		}
-#endif
-		return 29;
-	    }
-    }
+		pax_packet_set_len(pdx->BioPack, packet_len - 1);
+	} else if (VerifyChecksum(pdx->BioPack)) {
+		ERR("verify checksum failed: seq: %02x, type: %02x, "
+		    "length: %u\n", pdx->BioPack->SeqNo,
+		    pdx->BioPack->ReqType, packet_len);
+		return -EBADMSG;
+	}
 
 	return 0;
 }
@@ -312,7 +332,7 @@ static void SleepMs(unsigned int nMs, struct tty_pos *dev)
 	}
 
 	wait_event_timeout(pdx->write_wait,
-	    (atomic_read(&pdx->write_flag) == 1), timeout);
+	    atomic_read(&pdx->write_flag) || kthread_should_stop(), timeout);
 }
 
 static int ThreadProcessing(void *data)
@@ -344,7 +364,7 @@ static int ThreadProcessing(void *data)
 		goto exit;
 	}
 #endif
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
+	if (pax_device_version(pdx) >= 0x300)
     {
         retval =usb_control_msg(pdx->udev,usb_sndctrlpipe(pdx->udev, 0),
             0x01,0x40,0x300,0,
@@ -357,20 +377,22 @@ static int ThreadProcessing(void *data)
         }
     }
 
-    for(loops=0;pdx->udev->descriptor.bcdDevice >= 0x200 && loops<MAX_RETRY_S;loops++)
+	for (loops = 0; pax_device_version(pdx) >= 0x200 &&
+	    loops < MAX_RETRY_S; loops++)
     {
 		if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
 		pdx->BioPack->SeqNo = pdx->SeqCount;
 		pdx->BioPack->ReqType = MAXDATA_COMMAND;
-		pdx->BioPack->Len = 0;
+		pax_packet_set_len(pdx->BioPack, 0);
         retval = ProcessCommand((struct tty_pos *)pdx);
 
-        if(retval!=0)
-        {
-            retval+=400;
+		if(retval!=0)
+		{
+			if (retval > 0)
+				retval += 400;
             goto loop_g_tail;
         }
-        if(pdx->BioPack->Len !=2)
+		if (pax_packet_len(pdx->BioPack) != 2)
         {
             retval=430;
             goto loop_g_tail;
@@ -387,13 +409,17 @@ static int ThreadProcessing(void *data)
 			goto loop_g_tail;
 		}
 
-        if(pdx->BioPack->Len==0)
+		if (pax_packet_len(pdx->BioPack) == 0)
         {
             retval = 433;
             goto loop_g_tail;
         }
 
-        memcpy(&pdx->maxdata,pdx->BioPack->Data,sizeof(pdx->maxdata));
+		pdx->maxdata = get_unaligned_le16(pdx->BioPack->Data);
+		if (pdx->maxdata < 2) {
+			retval = 434;
+			goto loop_g_tail;
+		}
         if(pdx->maxdata>sizeof(pdx->BioPack->Data))
             pdx->maxdata = sizeof(pdx->BioPack->Data);
 
@@ -407,25 +433,29 @@ static int ThreadProcessing(void *data)
     }
     if(retval)goto exit;
 
-	while (pdx->ThreadState == THREAD_RUNNING) {
+	while (pax_thread_state(pdx) == THREAD_RUNNING &&
+	    !kthread_should_stop()) {
 
 		/* get device buffer status */
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			/* building command pack */
 			if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = STATUS_COMMAND;
-			pdx->BioPack->Len = 0;
+			pax_packet_set_len(pdx->BioPack, 0);
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 100;
+				if (retval > 0)
+					retval += 100;
 				goto loop_s_tail;
 			}
 
-			if (pdx->BioPack->Len != 16) {
-                ERR("pdx->BioPack->Len:%d\n",pdx->BioPack->Len);
+			if (pax_packet_len(pdx->BioPack) != 16) {
+				ERR("response length: %u\n",
+				    pax_packet_len(pdx->BioPack));
 				retval = 130;
 				goto loop_s_tail;
 			}
@@ -440,11 +470,10 @@ static int ThreadProcessing(void *data)
 				goto loop_s_tail;
 			}
 
-			memcpy(&pdx->BioDevState, pdx->BioPack->Data,
-			    sizeof(pdx->BioDevState));
+			pax_decode_state(&pdx->BioDevState, pdx->BioPack->Data);
 
 			if ((!pdx->BioDevState.TxLeft) &&
-			    IS_POOL_EMPTY(pdx->TxPool)) {
+			    pax_tx_empty(pdx)) {
 				SleepMs(1, (struct tty_pos *)pdx);
 			}
 
@@ -462,7 +491,8 @@ static int ThreadProcessing(void *data)
  r_process:	/* read from usb device */
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			if (!pdx->BioDevState.TxLeft)
 				goto w_process;
 
@@ -488,14 +518,15 @@ static int ThreadProcessing(void *data)
 
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = READ_COMMAND;
-			pdx->BioPack->Len = 2;
+			pax_packet_set_len(pdx->BioPack, 2);
 			/* in dlen required */
 			pdx->BioPack->Data[0] = (unsigned short)rlen & 0xff;
 			pdx->BioPack->Data[1] = (unsigned short)rlen >> 8;
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 200;
+				if (retval > 0)
+					retval += 200;
 				goto loop_r_tail;
 			}
 
@@ -506,11 +537,10 @@ static int ThreadProcessing(void *data)
 
 			if (pdx->BioPack->ReqType != READ_COMMAND) {
 				if ((pdx->BioPack->ReqType == STATUS_COMMAND) &&
-				    (pdx->BioPack->Len >=
+				    (pax_packet_len(pdx->BioPack) >=
 				    sizeof(pdx->BioDevState))) {
-					memcpy(&pdx->BioDevState,
-					    pdx->BioPack->Data,
-					    sizeof(pdx->BioDevState));
+					pax_decode_state(&pdx->BioDevState,
+					    pdx->BioPack->Data);
 					goto w_process;	/* no data to fetch */
 				}
 
@@ -521,14 +551,15 @@ static int ThreadProcessing(void *data)
 				goto loop_r_tail;
 			}
 
-			if (pdx->BioPack->Len > rlen) {
+			if (pax_packet_len(pdx->BioPack) > rlen) {
 				ERR("MORE DATA FETCHED THAN DECLARED, NEED: "
-				    "%d, RN: %d\n", rlen, pdx->BioPack->Len);
+				    "%d, RN: %u\n", rlen,
+				    pax_packet_len(pdx->BioPack));
 				retval = 234;
 				goto exit;
 			}
 
-			rlen = pdx->BioPack->Len;
+			rlen = pax_packet_len(pdx->BioPack);
 #if 0
 			for (j = 0; j < rlen - 1; j++) {
 				if ((pdx->BioPack.Data[j] + 1 !=
@@ -568,7 +599,7 @@ static int ThreadProcessing(void *data)
 
  w_process:	/* write to usb device */
 
-		wlen = GET_USING_POOL(pdx->TxPool);
+		wlen = pax_tx_used(pdx);
 		if(wlen==0)
 		{
 			tty_wakeup(tty);
@@ -584,7 +615,8 @@ static int ThreadProcessing(void *data)
 		}
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING); loops++) {
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
+		    !kthread_should_stop(); loops++) {
 			if (wlen == 0)
 				break;
 
@@ -594,21 +626,24 @@ static int ThreadProcessing(void *data)
 
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = WRITE_COMMAND;
-			pdx->BioPack->Len = (unsigned short)wlen;
+			pax_packet_set_len(pdx->BioPack, wlen);
 
+			spin_lock_irqsave(&pdx->lock, flags);
 			for (i = 0; i < wlen; i++) {
 				pdx->BioPack->Data[i] =
 				    pdx->TxPool.Buffer[(pdx->TxPool.ReadPos +
 				    i) % POOL_SIZE];
 			}
+			spin_unlock_irqrestore(&pdx->lock, flags);
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
-				retval += 300;
+				if (retval > 0)
+					retval += 300;
 				goto loop_w_tail;
 			}
 
-			if (pdx->BioPack->Len != 16) {
+			if (pax_packet_len(pdx->BioPack) != 16) {
 				retval = 330;
 				goto loop_w_tail;
 			}
@@ -622,9 +657,9 @@ static int ThreadProcessing(void *data)
 
 				ERR(" SEQ: %02X, type: %02X, dn: %d\n",
 				    pdx->BioPack->SeqNo, pdx->BioPack->ReqType,
-				    pdx->BioPack->Len);
+				    pax_packet_len(pdx->BioPack));
 
-				for (i = 0; i < pdx->BioPack->Len; i++) {
+			for (i = 0; i < pax_packet_len(pdx->BioPack); i++) {
 					INFO("%02X ", pdx->BioPack->Data[i]);
 				}
 
@@ -640,7 +675,7 @@ static int ThreadProcessing(void *data)
 
 				ERR(" SEQ: %02X, type: %02X, dn: %d\n",
 				    pdx->BioPack->SeqNo, pdx->BioPack->ReqType,
-				    pdx->BioPack->Len);
+				    pax_packet_len(pdx->BioPack));
 
 				for (i = 0; i < sizeof(pdx->BioPack->Data);
 				    i++) {
@@ -654,15 +689,16 @@ static int ThreadProcessing(void *data)
 #if 0
 			INFO("%02X, WN: %d\n", pdx->SeqCount,wlen);
 #endif
-			local_irq_save(flags);
-            if(pdx->TxPool.ReadPos!=pdx->TxPool.WritePos)
-    			pdx->TxPool.ReadPos = (pdx->TxPool.ReadPos + wlen) %POOL_SIZE;
-			local_irq_restore(flags);
-			memcpy(&pdx->BioDevState, pdx->BioPack->Data,
-			    sizeof(pdx->BioDevState));
+			spin_lock_irqsave(&pdx->lock, flags);
+			if (pdx->TxPool.ReadPos != pdx->TxPool.WritePos) {
+				pdx->TxPool.ReadPos =
+				    (pdx->TxPool.ReadPos + wlen) % POOL_SIZE;
+			}
+			spin_unlock_irqrestore(&pdx->lock, flags);
+			pax_decode_state(&pdx->BioDevState, pdx->BioPack->Data);
 
 			tty_wakeup(tty);
-			if (!IS_POOL_EMPTY(pdx->TxPool))
+			if (!pax_tx_empty(pdx))
 				goto w_process;
 
 			atomic_set(&pdx->write_flag, 0);
@@ -687,13 +723,11 @@ static int ThreadProcessing(void *data)
 		ResetPipePort(pdx);
 	}
 
-    atomic_set(&pdx->openCnt,0);
-
 	if(tty!=NULL)
 	{
-		local_irq_save(flags);
+		spin_lock_irqsave(&pdx->lock, flags);
 		INIT_POOL_BUFFER(pdx->TxPool);
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 
 		for(i=0;i<10;i++)
 		{
@@ -702,9 +736,9 @@ static int ThreadProcessing(void *data)
 		}
 	}
 
-	local_irq_save(flags);
-	pdx->ThreadState = THREAD_INIT;
-	local_irq_restore(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	INFO("ThreadProcessing Exit\n");
 	return 0;
 }
@@ -713,29 +747,46 @@ static void pos_delete(struct kref *kref)
 {
 	struct tty_pos *pdx = to_pos_dev(kref);
 
-	if (pdx == NULL)
-		return;
-
-    if(pdx->devIndex >= POS_TTY_MINORS)
-		return;
-
-    while(atomic_read(&pdx->rc_busy)==1)
-        msleep(100);
-
-	if (pdx->tty) {
-		pdx->tty->driver_data = NULL;
-	}
-
-	pdx_table[pdx->devIndex] = NULL;
+	mutex_lock(&pdx_table_lock);
+	if (pdx_table[pdx->devIndex] == pdx)
+		pdx_table[pdx->devIndex] = NULL;
+	mutex_unlock(&pdx_table_lock);
 	usb_free_urb(pdx->urb);
 	usb_put_dev(pdx->udev);
 	kfree(pdx->BioPack);
-	kfree(pdx);
+	kvfree(pdx);
+}
+
+static void pos_stop_thread(struct tty_pos *pdx)
+{
+	struct task_struct *thread;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	thread = pdx->thread;
+	pdx->thread = NULL;
+	if (THREAD_IS_RUNNING(pax_thread_state(pdx)))
+		WRITE_ONCE(pdx->ThreadState, THREAD_STOPPED);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	if (!thread)
+		return;
+
+	atomic_set(&pdx->write_flag, 1);
+	wake_up(&pdx->write_wait);
+	usb_kill_urb(pdx->urb);
+	kthread_stop(thread);
+	put_task_struct(thread);
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 }
 
 static int pos_open(struct tty_struct *tty, struct file *filp)
 {
 	struct tty_pos *pdx;
+	struct task_struct *thread;
     volatile unsigned int cnt=0;
     int ret=0;
 	unsigned long flags;
@@ -745,35 +796,41 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
     if(tty==NULL)return -EINVAL;
     if(tty->index >= POS_TTY_MINORS || tty->index<0)return -ECHRNG;
 
+	mutex_lock(&pdx_table_lock);
 	pdx = pdx_table[tty->index];
-	if (pdx == NULL)
+	if (pdx == NULL || atomic_read(&pdx->discon) ||
+	    !kref_get_unless_zero(&pdx->kref)) {
+		mutex_unlock(&pdx_table_lock);
 		return -ENODEV;
+	}
+	mutex_unlock(&pdx_table_lock);
 
-    if(pdx->interface==NULL || atomic_read(&pdx->discon))
-        return -EIO;
+	if (pdx->interface == NULL || atomic_read(&pdx->discon)) {
+		ret = -EIO;
+		goto out_put;
+	}
 
-	local_irq_save(flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
+	spin_lock_irqsave(&pdx->lock, flags);
+    if(THREAD_IS_RUNNING(pax_thread_state(pdx)))
 	{
 		atomic_inc(&pdx->openCnt);
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		return 0;
 	}
-	local_irq_restore(flags);
-
-    atomic_set(&pdx->rc_busy,1);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 
 	tty->driver_data = pdx;
 	pdx->tty = tty;
 
     cnt = 0;
-    while(pdx->ThreadState!=THREAD_INIT)
+    while (pax_thread_state(pdx) != THREAD_INIT)
     {
         msleep(100);
         if(cnt++>50)
         {
             ret = -EBUSY;
-            ERR("DEVICE BUSY state:0x%X\n",pdx->ThreadState);
+			ERR("DEVICE BUSY state:0x%X\n",
+			    pax_thread_state(pdx));
             goto exit;
         }
         if(atomic_read(&pdx->discon)==1)
@@ -783,30 +840,46 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
         }
     }
 
+	pos_stop_thread(pdx);
+
     #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
     tty_port_tty_set(&pos_port[pdx->devIndex], tty);
     #endif
 
-    local_irq_save(flags);
-	pdx->ThreadState = THREAD_RUNNING;
-    local_irq_restore(flags);
-    {
-        struct task_struct *thread;
-        thread = kthread_run(ThreadProcessing,(struct tty_pos *)pdx,"ThreadProcessing");
-        if (IS_ERR(thread))
-        {
-            local_irq_save(flags);
-    		pdx->ThreadState = THREAD_INIT;
-            local_irq_restore(flags);
-    		ret = -ESRCH;
-    		ERR("FAILED TO CREATE KERNEL THREAD!\n");
-            goto exit;
-    	}
-    }
+	thread = kthread_create(ThreadProcessing, pdx, "ttyPos/%u",
+	    pdx->devIndex);
+	if (IS_ERR(thread)) {
+		ret = PTR_ERR(thread);
+		ERR("failed to create kernel thread: %d\n", ret);
+		goto exit;
+	}
+	get_task_struct(thread);
+	spin_lock_irqsave(&pdx->lock, flags);
+	if (atomic_read(&pdx->discon)) {
+		spin_unlock_irqrestore(&pdx->lock, flags);
+		kthread_stop(thread);
+		put_task_struct(thread);
+		ret = -ENODEV;
+		goto exit;
+	}
+	pdx->thread = thread;
+	WRITE_ONCE(pdx->ThreadState, THREAD_RUNNING);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+	wake_up_process(thread);
     atomic_inc(&pdx->openCnt);
 
 exit:
-    atomic_set(&pdx->rc_busy,0);
+	if (ret) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+		tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
+#endif
+		pdx->tty = NULL;
+		tty->driver_data = NULL;
+	}
+	if (!ret)
+		return 0;
+out_put:
+	kref_put(&pdx->kref, pos_delete);
 	return ret;
 }
 
@@ -822,56 +895,46 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 
 	pdx = tty->driver_data;
 	if (pdx == NULL)return;
-    if(pdx_table[pdx->devIndex]==NULL)
-        return;
-
-    #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
-    #endif
 
     if(atomic_read(&pdx->openCnt)==0)return;
-    atomic_set(&pdx->rc_busy,1);
     atomic_dec(&pdx->openCnt);
 	if(atomic_read(&pdx->openCnt))
 	{
-        atomic_set(&pdx->rc_busy,0);
+		kref_put(&pdx->kref, pos_delete);
         return;
 	}
 
 	for(i=0;i<10;i++)
 	{
-		if(pdx->ThreadState != THREAD_RUNNING)break;
-		if(pdx->TxPool.ReadPos==pdx->TxPool.WritePos)break;
+		if (pax_thread_state(pdx) != THREAD_RUNNING)
+			break;
+		if (pax_tx_empty(pdx))
+			break;
 		msleep(50);
 	}
 
-	local_irq_save(flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
-    {
-        pdx->ThreadState=THREAD_STOPPED;
-		local_irq_restore(flags);
-		while(pdx->ThreadState==THREAD_STOPPED)
-		{
-			msleep(1);
-		}
-    }
-    else
-    {
-        INIT_POOL_BUFFER(pdx->TxPool);
-		local_irq_restore(flags);
+	pos_stop_thread(pdx);
+	spin_lock_irqsave(&pdx->lock, flags);
+	INIT_POOL_BUFFER(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+	for (i = 0; i < 3; i++) {
+		tty_wakeup(tty);
+		msleep(1);
+	}
 
-		for(i=0;i<3;i++)
-		{
-			tty_wakeup(tty);
-			msleep(1);
-		}
-    }
-
-    atomic_set(&pdx->rc_busy,0);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	tty_port_tty_set(&pos_port[pdx->devIndex], NULL);
+#endif
+	pdx->tty = NULL;
+	tty->driver_data = NULL;
+	kref_put(&pdx->kref, pos_delete);
 }
 
-static int pos_write(struct tty_struct *tty, const unsigned char *buf,
-    int count)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+static ssize_t pos_write(struct tty_struct *tty, const u8 *buf, size_t count)
+#else
+static int pos_write(struct tty_struct *tty, const unsigned char *buf, int count)
+#endif
 {
 	struct tty_pos *pdx = tty->driver_data;
 	unsigned int wn, i;
@@ -881,10 +944,10 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf,
 	if (!pdx)
 		return -ENODEV;
 
-    if(pdx->interface==NULL || atomic_read(&pdx->discon))
-        return -EIO;
+	if (pdx->interface == NULL || atomic_read(&pdx->discon))
+		return -EIO;
 
-	if (!THREAD_IS_RUNNING(pdx->ThreadState)) {
+	if (!THREAD_IS_RUNNING(pax_thread_state(pdx))) {
 		retval = -EIO;
 		goto exit;
 	}
@@ -894,14 +957,14 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf,
 		goto exit;
 	}
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	wn = GET_SPACE_POOL(pdx->TxPool);
 	if (wn >= count) {
 		wn = count;
 	}
     else if(wn == 0)
 	{
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		retval = 0;
         goto exit;
 	}
@@ -913,7 +976,7 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf,
 
 	pdx->TxPool.WritePos = (pdx->TxPool.WritePos + wn) % POOL_SIZE;
 	retval = wn;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 
 	atomic_set(&pdx->write_flag, 1);
 	wake_up(&pdx->write_wait);
@@ -921,16 +984,16 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf,
 	return retval;
 }
 
-static int pos_write_room(struct tty_struct *tty)
+static unsigned int pos_write_room(struct tty_struct *tty)
 {
 	struct tty_pos *pdx = tty->driver_data;
 	int room = -EINVAL;
 	unsigned long flags;
 
 	if (!pdx)return 0;
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	room = GET_SPACE_POOL(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	return room;
 }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3,0,0)
@@ -959,7 +1022,10 @@ static int pos_ioctl(struct tty_struct *tty, unsigned int cmd,
 #define RELEVANT_IFLAG(iflag) \
 	((iflag) & (IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK))
 
-#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+static void pos_set_termios(struct tty_struct *tty,
+    const struct ktermios *old_termios)
+#elif (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
 static void pos_set_termios(struct tty_struct *tty,
     struct ktermios *old_termios)
 #else
@@ -1086,13 +1152,13 @@ static void pos_flush_buffer(struct tty_struct *tty)
 	pdx = tty->driver_data;
 	if (!pdx)return;
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	INIT_POOL_BUFFER(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	tty_wakeup(tty);
 }
 
-static int pos_chars_in_buffer(struct tty_struct *tty)
+static unsigned int pos_chars_in_buffer(struct tty_struct *tty)
 {
 	int in_buf_len;
 	struct tty_pos *pdx;
@@ -1103,9 +1169,9 @@ static int pos_chars_in_buffer(struct tty_struct *tty)
 	if (!pdx)return 0;
 	if (atomic_read(&pdx->discon))return 0;
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	in_buf_len = GET_USING_POOL(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	return in_buf_len;
 }
 
@@ -1130,7 +1196,7 @@ static int pos_tiocmget(struct tty_struct *tty)
 
 	if (!pdx)
 		return -ENODEV;
-    local_irq_save(flags);
+    spin_lock_irqsave(&pdx->lock, flags);
 	msr = pdx->msr;
 	mcr = pdx->mcr;
 
@@ -1141,7 +1207,7 @@ static int pos_tiocmget(struct tty_struct *tty)
 	    ((msr & MSR_CD) ? TIOCM_CAR : 0) |	/* Carrier detect is set */
 	    ((msr & MSR_RI) ? TIOCM_RI : 0) |	/* Ring Indicator is set */
 	    ((msr & MSR_DSR) ? TIOCM_DSR : 0);		/* DSR is set */
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 	return result;
 }
 
@@ -1159,7 +1225,7 @@ static int pos_tiocmset(struct tty_struct *tty, unsigned int set,
 
 	if (!pdx)
 		return -ENODEV;
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	mcr = pdx->mcr;
 
 	if (set & TIOCM_RTS) {
@@ -1178,7 +1244,7 @@ static int pos_tiocmset(struct tty_struct *tty, unsigned int set,
 
 	/* set the new MCR value in the device */
 	pdx->mcr = mcr;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 	return 0;
 }
 
@@ -1205,37 +1271,34 @@ static int pos_usb_probe(struct usb_interface *interface,
 	struct tty_pos *pdx;
 	struct usb_host_interface *iface_desc;
 	struct usb_endpoint_descriptor *endpoint;
+	struct device *tty_dev;
 
-	int i, retval = -ENOMEM,errcnt;
+	int i, retval = -ENOMEM;
 
+	mutex_lock(&pdx_table_lock);
     for(i=0;i<POS_TTY_MINORS;i++)
     {
 		if (pdx_table[i] == NULL)
 			break;
 	}
 
-    if(i==POS_TTY_MINORS)
-		return -ENOMEM;
-
-	for(errcnt=0;errcnt<5;errcnt++)
-	{
-		pdx = kzalloc(sizeof(*pdx),/* GFP_KERNEL */ GFP_ATOMIC);
-		if(pdx)break;
-		msleep(1);
+	if (i == POS_TTY_MINORS) {
+		mutex_unlock(&pdx_table_lock);
+		return -ENOSPC;
 	}
+
+	pdx = kvzalloc(sizeof(*pdx), GFP_KERNEL);
 	if (!pdx) {
 		ERR("OUT OF MEMORY pdx\n");
+		mutex_unlock(&pdx_table_lock);
 		return -ENOMEM;
 	}
 
-	for(errcnt=0;errcnt<5;errcnt++)
-	{
-		pdx->BioPack = kzalloc(sizeof(*pdx->BioPack), GFP_ATOMIC);
-		if(pdx->BioPack)break;
-		msleep(1);
-	}
+	pdx->BioPack = kzalloc(sizeof(*pdx->BioPack), GFP_KERNEL);
 	if (!pdx->BioPack) {
 		ERR("OUT OF MEMORY BioPack\n");
+		kvfree(pdx);
+		mutex_unlock(&pdx_table_lock);
 		return -ENOMEM;
 	}
 
@@ -1245,8 +1308,9 @@ static int pos_usb_probe(struct usb_interface *interface,
     atomic_set(&pdx->openCnt,0);
 	pdx->devIndex = i;
 	pdx_table[pdx->devIndex] = pdx;
+	mutex_unlock(&pdx_table_lock);
     pdx->maxdata=508;
-    pdx->ThreadState = THREAD_INIT;
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
 
 	INIT_POOL_BUFFER(pdx->TxPool);
 
@@ -1257,14 +1321,15 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	init_waitqueue_head(&pdx->write_wait);
 	atomic_set(&pdx->write_flag, 0);
+	mutex_init(&pdx->io_mutex);
+	spin_lock_init(&pdx->lock);
 
-    atomic_set(&pdx->rc_busy,0);
     atomic_set(&pdx->discon,0);
 
 	pdx->udev = usb_get_dev(interface_to_usbdev(interface));
 	pdx->interface = interface;
-    INFO("bcdDevice:%X\n",pdx->udev->descriptor.bcdDevice);
-	pdx->urb = usb_alloc_urb(0, /* GFP_KERNEL */ GFP_ATOMIC);
+	INFO("bcdDevice:%X\n", pax_device_version(pdx));
+	pdx->urb = usb_alloc_urb(0, GFP_KERNEL);
 	if (!pdx->urb) {
 		retval = -ENOMEM;
 		ERR("FAILED ALLOC URB!\n");
@@ -1276,15 +1341,20 @@ static int pos_usb_probe(struct usb_interface *interface,
 	for (i = 0; i < iface_desc->desc.bNumEndpoints; ++i) {
 		endpoint = &iface_desc->endpoint[i].desc;
 
-		if (endpoint->bEndpointAddress & 0x80) {
+		if (!pdx->bulk_in_epAddr && usb_endpoint_is_bulk_in(endpoint)) {
 			pdx->bulk_in_epAddr = endpoint->bEndpointAddress;
-		}
-		else {
+		} else if (!pdx->bulk_out_epAddr &&
+		    usb_endpoint_is_bulk_out(endpoint)) {
 			pdx->bulk_out_epAddr = endpoint->bEndpointAddress;
 		}
 	}
+	if (!pdx->bulk_in_epAddr || !pdx->bulk_out_epAddr) {
+		retval = -ENODEV;
+		ERR("bulk IN and OUT endpoints are required\n");
+		goto error;
+	}
 
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
+	if (pax_device_version(pdx) >= 0x300)
     {
         retval =usb_control_msg(pdx->udev,usb_sndctrlpipe(pdx->udev, 0),
             0x01,0x40,0x300,0,
@@ -1299,15 +1369,20 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	usb_set_intfdata(interface, pdx);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    tty_port_register_device(&pos_port[pdx->devIndex], pos_tty_driver,
-			pdx->devIndex, NULL);
+	tty_dev = tty_port_register_device(&pos_port[pdx->devIndex],
+	    pos_tty_driver, pdx->devIndex, &interface->dev);
 #else
-    tty_register_device(pos_tty_driver, pdx->devIndex, NULL);
+	tty_dev = tty_register_device(pos_tty_driver, pdx->devIndex,
+	    &interface->dev);
 #endif
+	if (IS_ERR(tty_dev)) {
+		retval = PTR_ERR(tty_dev);
+		usb_set_intfdata(interface, NULL);
+		goto error;
+	}
 
-    dev_info(&interface->dev,
-                "USB POS device now attached to ttyPos%d",
-                /*interface->minor*/pdx->devIndex);
+	dev_info(&interface->dev, "USB POS device now attached to ttyPos%d\n",
+	    pdx->devIndex);
 	return 0;
 
  error:
@@ -1329,27 +1404,21 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 	pdx = usb_get_intfdata(interface);
 	if (pdx == NULL)return;
 
-    atomic_set(&pdx->discon,1);
+	mutex_lock(&pdx_table_lock);
+	spin_lock_irqsave(&pdx->lock, flags);
+	atomic_set(&pdx->discon, 1);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+	mutex_unlock(&pdx_table_lock);
 
-	local_irq_save(flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
-    {
-        pdx->ThreadState=THREAD_STOPPED;
-		local_irq_restore(flags);
-		while(pdx->ThreadState==THREAD_STOPPED)
-		{
-			msleep(1);
-		}
-    }
-    else
-    {
-		local_irq_restore(flags);
-    }
+	pos_stop_thread(pdx);
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	tty_port_unregister_device(&pos_port[pdx->devIndex], pos_tty_driver,
+	    pdx->devIndex);
+	tty_port_tty_hangup(&pos_port[pdx->devIndex], false);
+#else
 	tty_unregister_device(pos_tty_driver, pdx->devIndex);
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-	tty_port_destroy(&pos_port[pdx->devIndex]);
-	#endif
+#endif
 
 	usb_set_intfdata(interface, NULL);
 	pdx->interface = NULL;
@@ -1367,7 +1436,8 @@ static int pos_usb_suspend(struct usb_interface *interface, pm_message_t message
 	pdx = usb_get_intfdata(interface);
 	if (pdx == NULL)return 0;
 
-    if(THREAD_IS_RUNNING(pdx->ThreadState))return -EBUSY;
+	if (THREAD_IS_RUNNING(pax_thread_state(pdx)))
+		return -EBUSY;
 
 	return 0;
 }
@@ -1419,9 +1489,6 @@ static struct usb_driver pos_usb_driver = {
 	.id_table = pos_usb_table,
 };
 
-/* Compatible with TTY_DRIVER_DYNAMIC_DEV and TTY_DRIVER_NO_DEVFS */
-#define TTY_USB_DEV     0x0008
-
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 
 static int pos_port_activate(struct tty_port *port, struct tty_struct *tty)
@@ -1434,12 +1501,20 @@ static void pos_port_shutdown(struct tty_port *port)
 
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static bool pos_carrier_raised(struct tty_port *port)
+#else
 static int pos_carrier_raised(struct tty_port *port)
+#endif
 {
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static void pos_dtr_rts(struct tty_port *port, bool onoff)
+#else
 static void pos_dtr_rts(struct tty_port *port, int onoff)
+#endif
 {
 }
 
@@ -1472,7 +1547,8 @@ static int __init pos_tty_init(void)
 	pos_tty_driver->minor_start = 0;
 	pos_tty_driver->type = TTY_DRIVER_TYPE_SERIAL;
 	pos_tty_driver->subtype = SERIAL_TYPE_NORMAL;
-	pos_tty_driver->flags = TTY_DRIVER_REAL_RAW | TTY_USB_DEV;
+	pos_tty_driver->flags = TTY_DRIVER_REAL_RAW |
+	    TTY_DRIVER_DYNAMIC_DEV;
 	pos_tty_driver->init_termios = tty_std_termios;
 	pos_tty_driver->init_termios.c_cflag = B9600 | CS8 | CREAD
 	    | HUPCL | CLOCAL;
@@ -1498,11 +1574,6 @@ static int __init pos_tty_init(void)
 		goto byebye1;
 	}
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    for (i = 0; i < POS_TTY_MINORS; i++)
-		tty_port_destroy(&pos_port[i]);
-#endif
-
 	result = usb_register(&pos_usb_driver);
 	if (result) {
 		ERR("%s - usb_register failed; err: %d\n",__func__, result);
@@ -1514,8 +1585,11 @@ static int __init pos_tty_init(void)
 byebye2:
 	tty_unregister_driver(pos_tty_driver);
 byebye1:
-    //put_tty_driver(pos_tty_driver);
-    tty_driver_kref_put(pos_tty_driver);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	for (i = 0; i < POS_TTY_MINORS; i++)
+		tty_port_destroy(&pos_port[i]);
+#endif
+	tty_driver_kref_put(pos_tty_driver);
 
 	return result;
 }
@@ -1528,13 +1602,12 @@ static void __exit pos_tty_exit(void)
 
 	usb_deregister(&pos_usb_driver);
 	tty_unregister_driver(pos_tty_driver);
-    //put_tty_driver(pos_tty_driver);
-    tty_driver_kref_put(pos_tty_driver);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    for (i = 0; i < POS_TTY_MINORS; i++)
+	for (i = 0; i < POS_TTY_MINORS; i++)
 		tty_port_destroy(&pos_port[i]);
 #endif
+	tty_driver_kref_put(pos_tty_driver);
 
     INFO("pos_tty_exit\n");
 }
@@ -1545,5 +1618,4 @@ module_exit(pos_tty_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("USB POS tty driver");
 MODULE_VERSION(DRV_VERSION);
-MODULE_ALIAS_LDISC(N_SLIP);
 

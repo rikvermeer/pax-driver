@@ -15,9 +15,11 @@
 #include <linux/uaccess.h>
 #endif
 #include <linux/usb.h>
+#include <linux/unaligned.h>
 #include <linux/mutex.h>
 #include <linux/time.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 
 #include <linux/err.h>
 #include <linux/kthread.h>
@@ -69,29 +71,28 @@ MODULE_DEVICE_TABLE(usb,pos_usb_table);
 #define MAX_TRANSFER_SIZE 512
 
 typedef struct _POOL {
-	volatile unsigned int ReadPos;
-	volatile unsigned int WritePos;
+	unsigned int ReadPos;
+	unsigned int WritePos;
 	unsigned char Buffer[POOL_SIZE];
 } __attribute__((packed)) POOL, *PPOOL;
 
 typedef struct {
 	unsigned char SeqNo;
 	unsigned char ReqType;		/* 0:OUT, 1:IN, 2:STAT, 3:RESET */
-	unsigned short Len;
+	__le16 Len;
 	unsigned char Data[MAX_DATA];
 } __attribute__((packed)) ST_BULK_IO;
 
 typedef struct {
-	volatile unsigned int TxBufSize;
-	volatile unsigned int RxBufSize;
-	volatile unsigned int TxLeft;
-	volatile unsigned int RxLeft;
-} __attribute__((packed)) ST_BIO_STATE;
+	u32 TxBufSize;
+	u32 RxBufSize;
+	u32 TxLeft;
+	u32 RxLeft;
+} ST_BIO_STATE;
 
 struct tty_pos {
 	struct tty_struct *tty;
 	unsigned char devIndex;
-    atomic_t rc_busy;
     atomic_t discon;
     atomic_t openCnt;
 
@@ -115,13 +116,15 @@ struct tty_pos {
 
 	struct kref kref;
 	struct mutex io_mutex;		/* synchronize I/O with disconnect */
-	volatile u8 ThreadState;
+	spinlock_t lock;			/* protect state and transmit queue */
+	struct task_struct *thread;
+	u8 ThreadState;
 
 	unsigned char SeqCount;
 	ST_BULK_IO *BioPack;		/* for IO access */
 	ST_BIO_STATE BioDevState;
 
-	volatile POOL TxPool;
+	POOL TxPool;
     unsigned short maxdata;
 };
 
