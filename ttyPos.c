@@ -723,7 +723,7 @@ static void pos_delete(struct kref *kref)
 	usb_free_urb(pdx->urb);
 	usb_put_dev(pdx->udev);
 	kfree(pdx->BioPack);
-	kfree(pdx);
+	kvfree(pdx);
 }
 
 static int pos_open(struct tty_struct *tty, struct file *filp)
@@ -1204,8 +1204,9 @@ static int pos_usb_probe(struct usb_interface *interface,
 	struct tty_pos *pdx;
 	struct usb_host_interface *iface_desc;
 	struct usb_endpoint_descriptor *endpoint;
+	struct device *tty_dev;
 
-	int i, retval = -ENOMEM,errcnt;
+	int i, retval = -ENOMEM;
 
     for(i=0;i<POS_TTY_MINORS;i++)
     {
@@ -1213,28 +1214,19 @@ static int pos_usb_probe(struct usb_interface *interface,
 			break;
 	}
 
-    if(i==POS_TTY_MINORS)
-		return -ENOMEM;
+	if (i == POS_TTY_MINORS)
+		return -ENOSPC;
 
-	for(errcnt=0;errcnt<5;errcnt++)
-	{
-		pdx = kzalloc(sizeof(*pdx),/* GFP_KERNEL */ GFP_ATOMIC);
-		if(pdx)break;
-		msleep(1);
-	}
+	pdx = kvzalloc(sizeof(*pdx), GFP_KERNEL);
 	if (!pdx) {
 		ERR("OUT OF MEMORY pdx\n");
 		return -ENOMEM;
 	}
 
-	for(errcnt=0;errcnt<5;errcnt++)
-	{
-		pdx->BioPack = kzalloc(sizeof(*pdx->BioPack), GFP_ATOMIC);
-		if(pdx->BioPack)break;
-		msleep(1);
-	}
+	pdx->BioPack = kzalloc(sizeof(*pdx->BioPack), GFP_KERNEL);
 	if (!pdx->BioPack) {
 		ERR("OUT OF MEMORY BioPack\n");
+		kvfree(pdx);
 		return -ENOMEM;
 	}
 
@@ -1263,7 +1255,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 	pdx->udev = usb_get_dev(interface_to_usbdev(interface));
 	pdx->interface = interface;
 	INFO("bcdDevice:%X\n", pax_device_version(pdx));
-	pdx->urb = usb_alloc_urb(0, /* GFP_KERNEL */ GFP_ATOMIC);
+	pdx->urb = usb_alloc_urb(0, GFP_KERNEL);
 	if (!pdx->urb) {
 		retval = -ENOMEM;
 		ERR("FAILED ALLOC URB!\n");
@@ -1275,12 +1267,17 @@ static int pos_usb_probe(struct usb_interface *interface,
 	for (i = 0; i < iface_desc->desc.bNumEndpoints; ++i) {
 		endpoint = &iface_desc->endpoint[i].desc;
 
-		if (endpoint->bEndpointAddress & 0x80) {
+		if (!pdx->bulk_in_epAddr && usb_endpoint_is_bulk_in(endpoint)) {
 			pdx->bulk_in_epAddr = endpoint->bEndpointAddress;
-		}
-		else {
+		} else if (!pdx->bulk_out_epAddr &&
+		    usb_endpoint_is_bulk_out(endpoint)) {
 			pdx->bulk_out_epAddr = endpoint->bEndpointAddress;
 		}
+	}
+	if (!pdx->bulk_in_epAddr || !pdx->bulk_out_epAddr) {
+		retval = -ENODEV;
+		ERR("bulk IN and OUT endpoints are required\n");
+		goto error;
 	}
 
 	if (pax_device_version(pdx) >= 0x300)
@@ -1298,15 +1295,20 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	usb_set_intfdata(interface, pdx);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    tty_port_register_device(&pos_port[pdx->devIndex], pos_tty_driver,
-			pdx->devIndex, NULL);
+	tty_dev = tty_port_register_device(&pos_port[pdx->devIndex],
+	    pos_tty_driver, pdx->devIndex, &interface->dev);
 #else
-    tty_register_device(pos_tty_driver, pdx->devIndex, NULL);
+	tty_dev = tty_register_device(pos_tty_driver, pdx->devIndex,
+	    &interface->dev);
 #endif
+	if (IS_ERR(tty_dev)) {
+		retval = PTR_ERR(tty_dev);
+		usb_set_intfdata(interface, NULL);
+		goto error;
+	}
 
-    dev_info(&interface->dev,
-                "USB POS device now attached to ttyPos%d",
-                /*interface->minor*/pdx->devIndex);
+	dev_info(&interface->dev, "USB POS device now attached to ttyPos%d\n",
+	    pdx->devIndex);
 	return 0;
 
  error:
