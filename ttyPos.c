@@ -647,10 +647,12 @@ static int ThreadProcessing(void *data)
 #if 0
 			INFO("%02X, WN: %d\n", pdx->SeqCount,wlen);
 #endif
-			local_irq_save(flags);
-            if(pdx->TxPool.ReadPos!=pdx->TxPool.WritePos)
-    			pdx->TxPool.ReadPos = (pdx->TxPool.ReadPos + wlen) %POOL_SIZE;
-			local_irq_restore(flags);
+			spin_lock_irqsave(&pdx->lock, flags);
+			if (pdx->TxPool.ReadPos != pdx->TxPool.WritePos) {
+				pdx->TxPool.ReadPos =
+				    (pdx->TxPool.ReadPos + wlen) % POOL_SIZE;
+			}
+			spin_unlock_irqrestore(&pdx->lock, flags);
 			memcpy(&pdx->BioDevState, pdx->BioPack->Data,
 			    sizeof(pdx->BioDevState));
 
@@ -684,9 +686,9 @@ static int ThreadProcessing(void *data)
 
 	if(tty!=NULL)
 	{
-		local_irq_save(flags);
+		spin_lock_irqsave(&pdx->lock, flags);
 		INIT_POOL_BUFFER(pdx->TxPool);
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 
 		for(i=0;i<10;i++)
 		{
@@ -695,9 +697,9 @@ static int ThreadProcessing(void *data)
 		}
 	}
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	pdx->ThreadState = THREAD_INIT;
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	INFO("ThreadProcessing Exit\n");
 	return 0;
 }
@@ -745,14 +747,14 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
     if(pdx->interface==NULL || atomic_read(&pdx->discon))
         return -EIO;
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
     if(THREAD_IS_RUNNING(pdx->ThreadState))
 	{
 		atomic_inc(&pdx->openCnt);
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		return 0;
 	}
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 
     atomic_set(&pdx->rc_busy,1);
 
@@ -780,17 +782,17 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
     tty_port_tty_set(&pos_port[pdx->devIndex], tty);
     #endif
 
-    local_irq_save(flags);
+    spin_lock_irqsave(&pdx->lock, flags);
 	pdx->ThreadState = THREAD_RUNNING;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
     {
         struct task_struct *thread;
         thread = kthread_run(ThreadProcessing,(struct tty_pos *)pdx,"ThreadProcessing");
         if (IS_ERR(thread))
         {
-            local_irq_save(flags);
+            spin_lock_irqsave(&pdx->lock, flags);
     		pdx->ThreadState = THREAD_INIT;
-            local_irq_restore(flags);
+            spin_unlock_irqrestore(&pdx->lock, flags);
     		ret = -ESRCH;
     		ERR("FAILED TO CREATE KERNEL THREAD!\n");
             goto exit;
@@ -838,11 +840,11 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 		msleep(50);
 	}
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
     if(THREAD_IS_RUNNING(pdx->ThreadState))
     {
         pdx->ThreadState=THREAD_STOPPED;
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		while(pdx->ThreadState==THREAD_STOPPED)
 		{
 			msleep(1);
@@ -851,7 +853,7 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
     else
     {
         INIT_POOL_BUFFER(pdx->TxPool);
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 
 		for(i=0;i<3;i++)
 		{
@@ -890,14 +892,14 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf, int count
 		goto exit;
 	}
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	wn = GET_SPACE_POOL(pdx->TxPool);
 	if (wn >= count) {
 		wn = count;
 	}
     else if(wn == 0)
 	{
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		retval = 0;
         goto exit;
 	}
@@ -909,7 +911,7 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf, int count
 
 	pdx->TxPool.WritePos = (pdx->TxPool.WritePos + wn) % POOL_SIZE;
 	retval = wn;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 
 	atomic_set(&pdx->write_flag, 1);
 	wake_up(&pdx->write_wait);
@@ -924,9 +926,9 @@ static unsigned int pos_write_room(struct tty_struct *tty)
 	unsigned long flags;
 
 	if (!pdx)return 0;
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	room = GET_SPACE_POOL(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	return room;
 }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3,0,0)
@@ -1085,9 +1087,9 @@ static void pos_flush_buffer(struct tty_struct *tty)
 	pdx = tty->driver_data;
 	if (!pdx)return;
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	INIT_POOL_BUFFER(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	tty_wakeup(tty);
 }
 
@@ -1102,9 +1104,9 @@ static unsigned int pos_chars_in_buffer(struct tty_struct *tty)
 	if (!pdx)return 0;
 	if (atomic_read(&pdx->discon))return 0;
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	in_buf_len = GET_USING_POOL(pdx->TxPool);
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&pdx->lock, flags);
 	return in_buf_len;
 }
 
@@ -1129,7 +1131,7 @@ static int pos_tiocmget(struct tty_struct *tty)
 
 	if (!pdx)
 		return -ENODEV;
-    local_irq_save(flags);
+    spin_lock_irqsave(&pdx->lock, flags);
 	msr = pdx->msr;
 	mcr = pdx->mcr;
 
@@ -1140,7 +1142,7 @@ static int pos_tiocmget(struct tty_struct *tty)
 	    ((msr & MSR_CD) ? TIOCM_CAR : 0) |	/* Carrier detect is set */
 	    ((msr & MSR_RI) ? TIOCM_RI : 0) |	/* Ring Indicator is set */
 	    ((msr & MSR_DSR) ? TIOCM_DSR : 0);		/* DSR is set */
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 	return result;
 }
 
@@ -1158,7 +1160,7 @@ static int pos_tiocmset(struct tty_struct *tty, unsigned int set,
 
 	if (!pdx)
 		return -ENODEV;
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
 	mcr = pdx->mcr;
 
 	if (set & TIOCM_RTS) {
@@ -1177,7 +1179,7 @@ static int pos_tiocmset(struct tty_struct *tty, unsigned int set,
 
 	/* set the new MCR value in the device */
 	pdx->mcr = mcr;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&pdx->lock, flags);
 	return 0;
 }
 
@@ -1248,6 +1250,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	init_waitqueue_head(&pdx->write_wait);
 	atomic_set(&pdx->write_flag, 0);
+	spin_lock_init(&pdx->lock);
 
     atomic_set(&pdx->rc_busy,0);
     atomic_set(&pdx->discon,0);
@@ -1332,11 +1335,11 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 
     atomic_set(&pdx->discon,1);
 
-	local_irq_save(flags);
+	spin_lock_irqsave(&pdx->lock, flags);
     if(THREAD_IS_RUNNING(pdx->ThreadState))
     {
         pdx->ThreadState=THREAD_STOPPED;
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
 		while(pdx->ThreadState==THREAD_STOPPED)
 		{
 			msleep(1);
@@ -1344,7 +1347,7 @@ static void pos_usb_disconnect(struct usb_interface *interface)
     }
     else
     {
-		local_irq_restore(flags);
+		spin_unlock_irqrestore(&pdx->lock, flags);
     }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))

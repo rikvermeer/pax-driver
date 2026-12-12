@@ -116,6 +116,7 @@ struct tty_pos {
 
 	struct kref kref;
 	struct mutex io_mutex;		/* synchronize I/O with disconnect */
+	spinlock_t lock;			/* protect state and transmit queue */
 	volatile u8 ThreadState;
 
 	unsigned char SeqCount;
