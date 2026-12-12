@@ -1489,9 +1489,6 @@ static struct usb_driver pos_usb_driver = {
 	.id_table = pos_usb_table,
 };
 
-/* Compatible with TTY_DRIVER_DYNAMIC_DEV and TTY_DRIVER_NO_DEVFS */
-#define TTY_USB_DEV     0x0008
-
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
 
 static int pos_port_activate(struct tty_port *port, struct tty_struct *tty)
@@ -1550,7 +1547,8 @@ static int __init pos_tty_init(void)
 	pos_tty_driver->minor_start = 0;
 	pos_tty_driver->type = TTY_DRIVER_TYPE_SERIAL;
 	pos_tty_driver->subtype = SERIAL_TYPE_NORMAL;
-	pos_tty_driver->flags = TTY_DRIVER_REAL_RAW | TTY_USB_DEV;
+	pos_tty_driver->flags = TTY_DRIVER_REAL_RAW |
+	    TTY_DRIVER_DYNAMIC_DEV;
 	pos_tty_driver->init_termios = tty_std_termios;
 	pos_tty_driver->init_termios.c_cflag = B9600 | CS8 | CREAD
 	    | HUPCL | CLOCAL;
