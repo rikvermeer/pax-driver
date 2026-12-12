@@ -71,8 +71,8 @@ MODULE_DEVICE_TABLE(usb,pos_usb_table);
 #define MAX_TRANSFER_SIZE 512
 
 typedef struct _POOL {
-	volatile unsigned int ReadPos;
-	volatile unsigned int WritePos;
+	unsigned int ReadPos;
+	unsigned int WritePos;
 	unsigned char Buffer[POOL_SIZE];
 } __attribute__((packed)) POOL, *PPOOL;
 
@@ -118,13 +118,13 @@ struct tty_pos {
 	struct mutex io_mutex;		/* synchronize I/O with disconnect */
 	spinlock_t lock;			/* protect state and transmit queue */
 	struct task_struct *thread;
-	volatile u8 ThreadState;
+	u8 ThreadState;
 
 	unsigned char SeqCount;
 	ST_BULK_IO *BioPack;		/* for IO access */
 	ST_BIO_STATE BioDevState;
 
-	volatile POOL TxPool;
+	POOL TxPool;
     unsigned short maxdata;
 };
 

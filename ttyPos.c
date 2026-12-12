@@ -29,6 +29,35 @@ static u16 pax_device_version(const struct tty_pos *pdx)
 	return le16_to_cpu(pdx->udev->descriptor.bcdDevice);
 }
 
+static u8 pax_thread_state(const struct tty_pos *pdx)
+{
+	return READ_ONCE(pdx->ThreadState);
+}
+
+static bool pax_tx_empty(struct tty_pos *pdx)
+{
+	unsigned long flags;
+	bool empty;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	empty = IS_POOL_EMPTY(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	return empty;
+}
+
+static unsigned int pax_tx_used(struct tty_pos *pdx)
+{
+	unsigned long flags;
+	unsigned int used;
+
+	spin_lock_irqsave(&pdx->lock, flags);
+	used = GET_USING_POOL(pdx->TxPool);
+	spin_unlock_irqrestore(&pdx->lock, flags);
+
+	return used;
+}
+
 static unsigned char ResetPipePort(struct tty_pos *dev)
 {
 	return 0;
@@ -396,11 +425,12 @@ static int ThreadProcessing(void *data)
     }
     if(retval)goto exit;
 
-	while (pdx->ThreadState == THREAD_RUNNING && !kthread_should_stop()) {
+	while (pax_thread_state(pdx) == THREAD_RUNNING &&
+	    !kthread_should_stop()) {
 
 		/* get device buffer status */
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
 		    !kthread_should_stop(); loops++) {
 			/* building command pack */
 			if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
@@ -436,7 +466,7 @@ static int ThreadProcessing(void *data)
 			    sizeof(pdx->BioDevState));
 
 			if ((!pdx->BioDevState.TxLeft) &&
-			    IS_POOL_EMPTY(pdx->TxPool)) {
+			    pax_tx_empty(pdx)) {
 				SleepMs(1, (struct tty_pos *)pdx);
 			}
 
@@ -454,7 +484,7 @@ static int ThreadProcessing(void *data)
  r_process:	/* read from usb device */
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
 		    !kthread_should_stop(); loops++) {
 			if (!pdx->BioDevState.TxLeft)
 				goto w_process;
@@ -563,7 +593,7 @@ static int ThreadProcessing(void *data)
 
  w_process:	/* write to usb device */
 
-		wlen = GET_USING_POOL(pdx->TxPool);
+		wlen = pax_tx_used(pdx);
 		if(wlen==0)
 		{
 			tty_wakeup(tty);
@@ -579,7 +609,7 @@ static int ThreadProcessing(void *data)
 		}
 
 		for (loops = 0; (loops < MAX_RETRY_S) &&
-		    (pdx->ThreadState == THREAD_RUNNING) &&
+		    (pax_thread_state(pdx) == THREAD_RUNNING) &&
 		    !kthread_should_stop(); loops++) {
 			if (wlen == 0)
 				break;
@@ -592,11 +622,13 @@ static int ThreadProcessing(void *data)
 			pdx->BioPack->ReqType = WRITE_COMMAND;
 			pax_packet_set_len(pdx->BioPack, wlen);
 
+			spin_lock_irqsave(&pdx->lock, flags);
 			for (i = 0; i < wlen; i++) {
 				pdx->BioPack->Data[i] =
 				    pdx->TxPool.Buffer[(pdx->TxPool.ReadPos +
 				    i) % POOL_SIZE];
 			}
+			spin_unlock_irqrestore(&pdx->lock, flags);
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
@@ -661,7 +693,7 @@ static int ThreadProcessing(void *data)
 			    sizeof(pdx->BioDevState));
 
 			tty_wakeup(tty);
-			if (!IS_POOL_EMPTY(pdx->TxPool))
+			if (!pax_tx_empty(pdx))
 				goto w_process;
 
 			atomic_set(&pdx->write_flag, 0);
@@ -700,7 +732,7 @@ static int ThreadProcessing(void *data)
 	}
 
 	spin_lock_irqsave(&pdx->lock, flags);
-	pdx->ThreadState = THREAD_INIT;
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
 	spin_unlock_irqrestore(&pdx->lock, flags);
 	INFO("ThreadProcessing Exit\n");
 	return 0;
@@ -728,8 +760,8 @@ static void pos_stop_thread(struct tty_pos *pdx)
 	spin_lock_irqsave(&pdx->lock, flags);
 	thread = pdx->thread;
 	pdx->thread = NULL;
-	if (THREAD_IS_RUNNING(pdx->ThreadState))
-		pdx->ThreadState = THREAD_STOPPED;
+	if (THREAD_IS_RUNNING(pax_thread_state(pdx)))
+		WRITE_ONCE(pdx->ThreadState, THREAD_STOPPED);
 	spin_unlock_irqrestore(&pdx->lock, flags);
 
 	if (!thread)
@@ -742,7 +774,7 @@ static void pos_stop_thread(struct tty_pos *pdx)
 	put_task_struct(thread);
 
 	spin_lock_irqsave(&pdx->lock, flags);
-	pdx->ThreadState = THREAD_INIT;
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
 	spin_unlock_irqrestore(&pdx->lock, flags);
 }
 
@@ -774,7 +806,7 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
 	}
 
 	spin_lock_irqsave(&pdx->lock, flags);
-    if(THREAD_IS_RUNNING(pdx->ThreadState))
+    if(THREAD_IS_RUNNING(pax_thread_state(pdx)))
 	{
 		atomic_inc(&pdx->openCnt);
 		spin_unlock_irqrestore(&pdx->lock, flags);
@@ -786,13 +818,14 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
 	pdx->tty = tty;
 
     cnt = 0;
-    while(pdx->ThreadState!=THREAD_INIT)
+    while (pax_thread_state(pdx) != THREAD_INIT)
     {
         msleep(100);
         if(cnt++>50)
         {
             ret = -EBUSY;
-            ERR("DEVICE BUSY state:0x%X\n",pdx->ThreadState);
+			ERR("DEVICE BUSY state:0x%X\n",
+			    pax_thread_state(pdx));
             goto exit;
         }
         if(atomic_read(&pdx->discon)==1)
@@ -825,7 +858,7 @@ static int pos_open(struct tty_struct *tty, struct file *filp)
 		goto exit;
 	}
 	pdx->thread = thread;
-	pdx->ThreadState = THREAD_RUNNING;
+	WRITE_ONCE(pdx->ThreadState, THREAD_RUNNING);
 	spin_unlock_irqrestore(&pdx->lock, flags);
 	wake_up_process(thread);
     atomic_inc(&pdx->openCnt);
@@ -868,8 +901,10 @@ static void pos_close(struct tty_struct *tty, struct file *filp)
 
 	for(i=0;i<10;i++)
 	{
-		if(pdx->ThreadState != THREAD_RUNNING)break;
-		if(pdx->TxPool.ReadPos==pdx->TxPool.WritePos)break;
+		if (pax_thread_state(pdx) != THREAD_RUNNING)
+			break;
+		if (pax_tx_empty(pdx))
+			break;
 		msleep(50);
 	}
 
@@ -904,10 +939,10 @@ static int pos_write(struct tty_struct *tty, const unsigned char *buf, int count
 	if (!pdx)
 		return -ENODEV;
 
-    if(pdx->interface==NULL || atomic_read(&pdx->discon))
-        return -EIO;
+	if (pdx->interface == NULL || atomic_read(&pdx->discon))
+		return -EIO;
 
-	if (!THREAD_IS_RUNNING(pdx->ThreadState)) {
+	if (!THREAD_IS_RUNNING(pax_thread_state(pdx))) {
 		retval = -EIO;
 		goto exit;
 	}
@@ -1270,7 +1305,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 	pdx_table[pdx->devIndex] = pdx;
 	mutex_unlock(&pdx_table_lock);
     pdx->maxdata=508;
-    pdx->ThreadState = THREAD_INIT;
+	WRITE_ONCE(pdx->ThreadState, THREAD_INIT);
 
 	INIT_POOL_BUFFER(pdx->TxPool);
 
@@ -1396,7 +1431,8 @@ static int pos_usb_suspend(struct usb_interface *interface, pm_message_t message
 	pdx = usb_get_intfdata(interface);
 	if (pdx == NULL)return 0;
 
-    if(THREAD_IS_RUNNING(pdx->ThreadState))return -EBUSY;
+	if (THREAD_IS_RUNNING(pax_thread_state(pdx)))
+		return -EBUSY;
 
 	return 0;
 }
