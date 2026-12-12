@@ -15,6 +15,7 @@
 #include <linux/uaccess.h>
 #endif
 #include <linux/usb.h>
+#include <linux/unaligned.h>
 #include <linux/mutex.h>
 #include <linux/time.h>
 #include <linux/sched.h>
@@ -77,7 +78,7 @@ typedef struct _POOL {
 typedef struct {
 	unsigned char SeqNo;
 	unsigned char ReqType;		/* 0:OUT, 1:IN, 2:STAT, 3:RESET */
-	unsigned short Len;
+	__le16 Len;
 	unsigned char Data[MAX_DATA];
 } __attribute__((packed)) ST_BULK_IO;
 

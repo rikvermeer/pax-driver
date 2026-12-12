@@ -11,6 +11,23 @@ static struct tty_pos *pdx_table[POS_TTY_MINORS];
 static struct tty_port	pos_port[POS_TTY_MINORS];
 #endif
 
+#define PAX_PACKET_HEADER_SIZE offsetof(ST_BULK_IO, Data)
+
+static u16 pax_packet_len(const ST_BULK_IO *packet)
+{
+	return get_unaligned_le16(&packet->Len);
+}
+
+static void pax_packet_set_len(ST_BULK_IO *packet, u16 len)
+{
+	put_unaligned_le16(len, &packet->Len);
+}
+
+static u16 pax_device_version(const struct tty_pos *pdx)
+{
+	return le16_to_cpu(pdx->udev->descriptor.bcdDevice);
+}
+
 static unsigned char ResetPipePort(struct tty_pos *dev)
 {
 	return 0;
@@ -51,7 +68,7 @@ static int VerifyChecksum(ST_BULK_IO *p_bio)
 	unsigned char a, b;
 	int i, dn;
 
-	dn = p_bio->Len + 4;
+	dn = pax_packet_len(p_bio) + PAX_PACKET_HEADER_SIZE;
 	a = 0;
 
 	for (i = 2; i < dn; i++) {
@@ -75,7 +92,7 @@ static void SetChecksum(ST_BULK_IO *p_bio)
 	unsigned char a;
 	int i, dn;
 
-	dn = p_bio->Len + 4;
+	dn = pax_packet_len(p_bio) + PAX_PACKET_HEADER_SIZE;
 	a = 0;
 
 	for (i = 2; i < dn; i++) {
@@ -175,117 +192,94 @@ out:
 static int ProcessCommand(struct tty_pos *dev)
 {
 	struct tty_pos *pdx = dev;
+	unsigned int actlen;
+	unsigned int packet_size;
+	unsigned int remaining;
+	unsigned char *buf = (unsigned char *)pdx->BioPack;
+	unsigned char req_type;
+	u16 packet_len;
+	bool protocol_v3;
 	int retval;
-    unsigned int actlen;
-    unsigned char reqType;
-    unsigned char *buf;
 
 	/* stage 1: send command pack */
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
-    {
-        pdx->BioPack->Len += 1;
-        pdx->BioPack->Data[pdx->BioPack->Len-1]=GetXOR((unsigned char *)pdx->BioPack, pdx->BioPack->Len-1+4);
-    }
-    else SetChecksum((ST_BULK_IO *)pdx->BioPack);
-
 	if (pdx->urb == NULL)
 		return -ENODEV;
 
 	if (pdx->urb->status == -EINPROGRESS)
 		return -EBUSY;
 
-	retval = SendAndWaitUrb((struct tty_pos *)pdx, usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr),
-        (unsigned char *)pdx->BioPack,pdx->BioPack->Len + 4,&actlen);
+	protocol_v3 = pax_device_version(pdx) >= 0x300;
+	packet_len = pax_packet_len(pdx->BioPack);
+	if (packet_len > MAX_DATA || (protocol_v3 && packet_len == MAX_DATA))
+		return -EMSGSIZE;
+
+	if (protocol_v3) {
+		pax_packet_set_len(pdx->BioPack, packet_len + 1);
+		pdx->BioPack->Data[packet_len] = GetXOR(buf,
+		    packet_len + PAX_PACKET_HEADER_SIZE);
+	} else {
+		SetChecksum(pdx->BioPack);
+	}
+
+	req_type = pdx->BioPack->ReqType & 0x0f;
+	packet_size = pax_packet_len(pdx->BioPack) + PAX_PACKET_HEADER_SIZE;
+	retval = SendAndWaitUrb(pdx,
+	    usb_sndbulkpipe(pdx->udev, pdx->bulk_out_epAddr), buf,
+	    packet_size, &actlen);
 
 	if (retval != 0)
 		return retval;
 
-    reqType = pdx->BioPack->ReqType;
 	/* stage 2: receive answer pack */
-
-	/* clear pack flags */
 	pdx->BioPack->SeqNo = 0;
 	pdx->BioPack->ReqType = 0;
-	pdx->BioPack->Len = 0;
-	if (pdx->urb == NULL)
-		return -ENODEV;
+	pax_packet_set_len(pdx->BioPack, 0);
 
-    if(reqType!=READ_COMMAND)
-    {
+	retval = SendAndWaitUrb(pdx,
+	    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr), buf,
+	    MAX_TRANSFER_SIZE, &actlen);
+	if (retval != 0)
+		return retval;
+	if (actlen < PAX_PACKET_HEADER_SIZE)
+		return -EPROTO;
+
+	packet_len = pax_packet_len(pdx->BioPack);
+	if (packet_len > MAX_DATA)
+		return -EMSGSIZE;
+	packet_size = packet_len + PAX_PACKET_HEADER_SIZE;
+
+	if (packet_size > MAX_TRANSFER_SIZE) {
+		if (req_type != READ_COMMAND || actlen != MAX_TRANSFER_SIZE)
+			return -EPROTO;
+
+		remaining = packet_size - MAX_TRANSFER_SIZE;
 		retval = SendAndWaitUrb(pdx,
 		    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-		    (unsigned char *)pdx->BioPack, MAX_TRANSFER_SIZE, &actlen);
+		    buf + MAX_TRANSFER_SIZE, remaining, &actlen);
 		if (retval != 0)
 			return retval;
-    }
-    else
-    {
-        buf=(unsigned char*)pdx->BioPack;
-		retval = SendAndWaitUrb(pdx,
-		    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-		    buf, MAX_TRANSFER_SIZE, &actlen);
-		if (retval != 0)
-			return retval;
+		if (actlen != remaining)
+			return -EPROTO;
+	} else if (actlen < packet_size) {
+		return -EPROTO;
+	}
 
-        if((pdx->BioPack->Len+4)>MAX_TRANSFER_SIZE)
-        {
-			retval = SendAndWaitUrb(pdx,
-			    usb_rcvbulkpipe(pdx->udev, pdx->bulk_in_epAddr),
-			    buf + MAX_TRANSFER_SIZE,
-			    pdx->BioPack->Len + 4 - MAX_TRANSFER_SIZE,
-			    &actlen);
-			if (retval != 0)
-				return retval;
-        }
-    }
-
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
-    {
-        if(pdx->BioPack->Len<1)return 29;
-        if(GetXOR((unsigned char *)pdx->BioPack, pdx->BioPack->Len+4))
-        {
-            ERR("VERIFY CHECKSUM FAILED: %d\n", retval);
-    		ERR("%X; %X; %X\n", pdx->BioPack->SeqNo,
-    		    pdx->BioPack->ReqType, pdx->BioPack->Len);
-            return 29;
-        }
-        pdx->BioPack->Len -=1;
-    }
-    else
-    {
-    	if (VerifyChecksum((ST_BULK_IO *)pdx->BioPack))
-        {
-    		unsigned int i;
-    		/* unsigned char x; */
-
-    		ERR("VERIFY CHECKSUM FAILED: %d\n", retval);
-    		ERR("%X; %X; %X\n", pdx->BioPack->SeqNo,
-    		    pdx->BioPack->ReqType, pdx->BioPack->Len);
-
-    		for (i = 0; i < 508; i++) {
-    			INFO("%X\n", pdx->BioPack->Data[i]);
-    		}
-#if 0
-    		for (i = 0, x = pdx->BioPack.Data[0];
-    		    i < pdx->BioPack.Len; i++, x++) {
-    			if (pdx->BioPack.Data[i] != x) {
-    				printk(KERN_ALERT "%d: %X; %X\n", i - 1,
-    				    pdx->BioPack.Data[i - 1], x - 1);
-    				printk(KERN_ALERT "%d: %X; %X\n", i,
-    				    pdx->BioPack.Data[i], x);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 1,
-    				    pdx->BioPack.Data[i + 1], x + 1);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 2,
-    				    pdx->BioPack.Data[i + 2], x + 2);
-    				printk(KERN_ALERT "%d: %X; %X\n", i + 3,
-    				    pdx->BioPack.Data[i + 3], x + 3);
-    				break;
-    			}
+	if (protocol_v3) {
+		if (packet_len < 1)
+			return -EBADMSG;
+		if (GetXOR(buf, packet_size)) {
+			ERR("verify checksum failed: seq: %02x, type: %02x, "
+			    "length: %u\n", pdx->BioPack->SeqNo,
+			    pdx->BioPack->ReqType, packet_len);
+			return -EBADMSG;
 		}
-#endif
-		return 29;
-	    }
-    }
+		pax_packet_set_len(pdx->BioPack, packet_len - 1);
+	} else if (VerifyChecksum(pdx->BioPack)) {
+		ERR("verify checksum failed: seq: %02x, type: %02x, "
+		    "length: %u\n", pdx->BioPack->SeqNo,
+		    pdx->BioPack->ReqType, packet_len);
+		return -EBADMSG;
+	}
 
 	return 0;
 }
@@ -332,7 +326,7 @@ static int ThreadProcessing(void *data)
 		goto exit;
 	}
 #endif
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
+	if (pax_device_version(pdx) >= 0x300)
     {
         retval =usb_control_msg(pdx->udev,usb_sndctrlpipe(pdx->udev, 0),
             0x01,0x40,0x300,0,
@@ -345,12 +339,13 @@ static int ThreadProcessing(void *data)
         }
     }
 
-    for(loops=0;pdx->udev->descriptor.bcdDevice >= 0x200 && loops<MAX_RETRY_S;loops++)
+	for (loops = 0; pax_device_version(pdx) >= 0x200 &&
+	    loops < MAX_RETRY_S; loops++)
     {
 		if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
 		pdx->BioPack->SeqNo = pdx->SeqCount;
 		pdx->BioPack->ReqType = MAXDATA_COMMAND;
-		pdx->BioPack->Len = 0;
+		pax_packet_set_len(pdx->BioPack, 0);
         retval = ProcessCommand((struct tty_pos *)pdx);
 
 		if(retval!=0)
@@ -359,7 +354,7 @@ static int ThreadProcessing(void *data)
 				retval += 400;
             goto loop_g_tail;
         }
-        if(pdx->BioPack->Len !=2)
+		if (pax_packet_len(pdx->BioPack) != 2)
         {
             retval=430;
             goto loop_g_tail;
@@ -376,13 +371,17 @@ static int ThreadProcessing(void *data)
 			goto loop_g_tail;
 		}
 
-        if(pdx->BioPack->Len==0)
+		if (pax_packet_len(pdx->BioPack) == 0)
         {
             retval = 433;
             goto loop_g_tail;
         }
 
-        memcpy(&pdx->maxdata,pdx->BioPack->Data,sizeof(pdx->maxdata));
+		pdx->maxdata = get_unaligned_le16(pdx->BioPack->Data);
+		if (pdx->maxdata < 2) {
+			retval = 434;
+			goto loop_g_tail;
+		}
         if(pdx->maxdata>sizeof(pdx->BioPack->Data))
             pdx->maxdata = sizeof(pdx->BioPack->Data);
 
@@ -405,7 +404,7 @@ static int ThreadProcessing(void *data)
 			if(!loops)pdx->SeqCount = (pdx->SeqCount + 1) & 0x0f;
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = STATUS_COMMAND;
-			pdx->BioPack->Len = 0;
+			pax_packet_set_len(pdx->BioPack, 0);
 
 			retval = ProcessCommand((struct tty_pos *)pdx);
 			if (retval != 0) {
@@ -414,8 +413,9 @@ static int ThreadProcessing(void *data)
 				goto loop_s_tail;
 			}
 
-			if (pdx->BioPack->Len != 16) {
-                ERR("pdx->BioPack->Len:%d\n",pdx->BioPack->Len);
+			if (pax_packet_len(pdx->BioPack) != 16) {
+				ERR("response length: %u\n",
+				    pax_packet_len(pdx->BioPack));
 				retval = 130;
 				goto loop_s_tail;
 			}
@@ -478,7 +478,7 @@ static int ThreadProcessing(void *data)
 
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = READ_COMMAND;
-			pdx->BioPack->Len = 2;
+			pax_packet_set_len(pdx->BioPack, 2);
 			/* in dlen required */
 			pdx->BioPack->Data[0] = (unsigned short)rlen & 0xff;
 			pdx->BioPack->Data[1] = (unsigned short)rlen >> 8;
@@ -497,7 +497,7 @@ static int ThreadProcessing(void *data)
 
 			if (pdx->BioPack->ReqType != READ_COMMAND) {
 				if ((pdx->BioPack->ReqType == STATUS_COMMAND) &&
-				    (pdx->BioPack->Len >=
+				    (pax_packet_len(pdx->BioPack) >=
 				    sizeof(pdx->BioDevState))) {
 					memcpy(&pdx->BioDevState,
 					    pdx->BioPack->Data,
@@ -512,14 +512,15 @@ static int ThreadProcessing(void *data)
 				goto loop_r_tail;
 			}
 
-			if (pdx->BioPack->Len > rlen) {
+			if (pax_packet_len(pdx->BioPack) > rlen) {
 				ERR("MORE DATA FETCHED THAN DECLARED, NEED: "
-				    "%d, RN: %d\n", rlen, pdx->BioPack->Len);
+				    "%d, RN: %u\n", rlen,
+				    pax_packet_len(pdx->BioPack));
 				retval = 234;
 				goto exit;
 			}
 
-			rlen = pdx->BioPack->Len;
+			rlen = pax_packet_len(pdx->BioPack);
 #if 0
 			for (j = 0; j < rlen - 1; j++) {
 				if ((pdx->BioPack.Data[j] + 1 !=
@@ -585,7 +586,7 @@ static int ThreadProcessing(void *data)
 
 			pdx->BioPack->SeqNo = pdx->SeqCount;
 			pdx->BioPack->ReqType = WRITE_COMMAND;
-			pdx->BioPack->Len = (unsigned short)wlen;
+			pax_packet_set_len(pdx->BioPack, wlen);
 
 			for (i = 0; i < wlen; i++) {
 				pdx->BioPack->Data[i] =
@@ -600,7 +601,7 @@ static int ThreadProcessing(void *data)
 				goto loop_w_tail;
 			}
 
-			if (pdx->BioPack->Len != 16) {
+			if (pax_packet_len(pdx->BioPack) != 16) {
 				retval = 330;
 				goto loop_w_tail;
 			}
@@ -614,9 +615,9 @@ static int ThreadProcessing(void *data)
 
 				ERR(" SEQ: %02X, type: %02X, dn: %d\n",
 				    pdx->BioPack->SeqNo, pdx->BioPack->ReqType,
-				    pdx->BioPack->Len);
+				    pax_packet_len(pdx->BioPack));
 
-				for (i = 0; i < pdx->BioPack->Len; i++) {
+			for (i = 0; i < pax_packet_len(pdx->BioPack); i++) {
 					INFO("%02X ", pdx->BioPack->Data[i]);
 				}
 
@@ -632,7 +633,7 @@ static int ThreadProcessing(void *data)
 
 				ERR(" SEQ: %02X, type: %02X, dn: %d\n",
 				    pdx->BioPack->SeqNo, pdx->BioPack->ReqType,
-				    pdx->BioPack->Len);
+				    pax_packet_len(pdx->BioPack));
 
 				for (i = 0; i < sizeof(pdx->BioPack->Data);
 				    i++) {
@@ -1261,7 +1262,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 
 	pdx->udev = usb_get_dev(interface_to_usbdev(interface));
 	pdx->interface = interface;
-    INFO("bcdDevice:%X\n",pdx->udev->descriptor.bcdDevice);
+	INFO("bcdDevice:%X\n", pax_device_version(pdx));
 	pdx->urb = usb_alloc_urb(0, /* GFP_KERNEL */ GFP_ATOMIC);
 	if (!pdx->urb) {
 		retval = -ENOMEM;
@@ -1282,7 +1283,7 @@ static int pos_usb_probe(struct usb_interface *interface,
 		}
 	}
 
-    if(pdx->udev->descriptor.bcdDevice >= 0x300)
+	if (pax_device_version(pdx) >= 0x300)
     {
         retval =usb_control_msg(pdx->udev,usb_sndctrlpipe(pdx->udev, 0),
             0x01,0x40,0x300,0,
