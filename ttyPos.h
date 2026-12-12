@@ -84,11 +84,11 @@ typedef struct {
 } __attribute__((packed)) ST_BULK_IO;
 
 typedef struct {
-	volatile unsigned int TxBufSize;
-	volatile unsigned int RxBufSize;
-	volatile unsigned int TxLeft;
-	volatile unsigned int RxLeft;
-} __attribute__((packed)) ST_BIO_STATE;
+	u32 TxBufSize;
+	u32 RxBufSize;
+	u32 TxLeft;
+	u32 RxLeft;
+} ST_BIO_STATE;
 
 struct tty_pos {
 	struct tty_struct *tty;

@@ -58,6 +58,14 @@ static unsigned int pax_tx_used(struct tty_pos *pdx)
 	return used;
 }
 
+static void pax_decode_state(ST_BIO_STATE *state, const u8 *data)
+{
+	state->TxBufSize = get_unaligned_le32(data);
+	state->RxBufSize = get_unaligned_le32(data + sizeof(__le32));
+	state->TxLeft = get_unaligned_le32(data + 2 * sizeof(__le32));
+	state->RxLeft = get_unaligned_le32(data + 3 * sizeof(__le32));
+}
+
 static unsigned char ResetPipePort(struct tty_pos *dev)
 {
 	return 0;
@@ -462,8 +470,7 @@ static int ThreadProcessing(void *data)
 				goto loop_s_tail;
 			}
 
-			memcpy(&pdx->BioDevState, pdx->BioPack->Data,
-			    sizeof(pdx->BioDevState));
+			pax_decode_state(&pdx->BioDevState, pdx->BioPack->Data);
 
 			if ((!pdx->BioDevState.TxLeft) &&
 			    pax_tx_empty(pdx)) {
@@ -532,9 +539,8 @@ static int ThreadProcessing(void *data)
 				if ((pdx->BioPack->ReqType == STATUS_COMMAND) &&
 				    (pax_packet_len(pdx->BioPack) >=
 				    sizeof(pdx->BioDevState))) {
-					memcpy(&pdx->BioDevState,
-					    pdx->BioPack->Data,
-					    sizeof(pdx->BioDevState));
+					pax_decode_state(&pdx->BioDevState,
+					    pdx->BioPack->Data);
 					goto w_process;	/* no data to fetch */
 				}
 
@@ -689,8 +695,7 @@ static int ThreadProcessing(void *data)
 				    (pdx->TxPool.ReadPos + wlen) % POOL_SIZE;
 			}
 			spin_unlock_irqrestore(&pdx->lock, flags);
-			memcpy(&pdx->BioDevState, pdx->BioPack->Data,
-			    sizeof(pdx->BioDevState));
+			pax_decode_state(&pdx->BioDevState, pdx->BioPack->Data);
 
 			tty_wakeup(tty);
 			if (!pax_tx_empty(pdx))
