@@ -1345,10 +1345,12 @@ static void pos_usb_disconnect(struct usb_interface *interface)
 		local_irq_restore(flags);
     }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	tty_port_unregister_device(&pos_port[pdx->devIndex], pos_tty_driver,
+	    pdx->devIndex);
+#else
 	tty_unregister_device(pos_tty_driver, pdx->devIndex);
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-	tty_port_destroy(&pos_port[pdx->devIndex]);
-	#endif
+#endif
 
 	usb_set_intfdata(interface, NULL);
 	pdx->interface = NULL;
@@ -1505,11 +1507,6 @@ static int __init pos_tty_init(void)
 		goto byebye1;
 	}
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    for (i = 0; i < POS_TTY_MINORS; i++)
-		tty_port_destroy(&pos_port[i]);
-#endif
-
 	result = usb_register(&pos_usb_driver);
 	if (result) {
 		ERR("%s - usb_register failed; err: %d\n",__func__, result);
@@ -1521,8 +1518,11 @@ static int __init pos_tty_init(void)
 byebye2:
 	tty_unregister_driver(pos_tty_driver);
 byebye1:
-    //put_tty_driver(pos_tty_driver);
-    tty_driver_kref_put(pos_tty_driver);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
+	for (i = 0; i < POS_TTY_MINORS; i++)
+		tty_port_destroy(&pos_port[i]);
+#endif
+	tty_driver_kref_put(pos_tty_driver);
 
 	return result;
 }
@@ -1535,13 +1535,12 @@ static void __exit pos_tty_exit(void)
 
 	usb_deregister(&pos_usb_driver);
 	tty_unregister_driver(pos_tty_driver);
-    //put_tty_driver(pos_tty_driver);
-    tty_driver_kref_put(pos_tty_driver);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0))
-    for (i = 0; i < POS_TTY_MINORS; i++)
+	for (i = 0; i < POS_TTY_MINORS; i++)
 		tty_port_destroy(&pos_port[i]);
 #endif
+	tty_driver_kref_put(pos_tty_driver);
 
     INFO("pos_tty_exit\n");
 }
